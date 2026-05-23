@@ -38,6 +38,7 @@ import type {
   ParsedDealTerms,
   BaseDeal,
   BonusRule,
+  VsUpside,
   SettlementCalculationResult,
   CalculationStep,
   CalculationWarning,
@@ -53,6 +54,12 @@ import {
   applyVsPercentageOfGross,
   applyDoor,
 } from "./formulas";
+import {
+  type ResolvedAssumptions,
+  computeResolvedExpenseBase,
+  computeResolvedCompGrossAdjustment,
+  applyBonusResolution,
+} from "./assumptions";
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -102,18 +109,37 @@ export type ExtendedCalcResult = SettlementCalculationResult & {
  * Called by the legacy calculateSettlement() wrapper in lib/dealMath.ts after
  * the legacy Deal row is adapted via parseLegacyDealToParsedTerms().
  * Can also be called directly once the LLM parsing path (Step 4+) is built.
+ *
+ * `resolved` is optional. When provided (Step 4+), it is produced by
+ * resolveAssumptions() in lib/settlement/assumptions.ts and applied to:
+ *   - comp gross adjustment        (compGrossMode)
+ *   - allowed expense base         (expenseMode + manual overrides)
+ *   - expense and hospitality caps (manualExpenseCap / manualHospitalityCap)
+ *   - bonus stacking               (bonusStackingMode)
+ *   - percentage basis override    (percentageBasisOverride on vs deals)
+ *   - manual deal value overrides  (guarantee, percentage, caps)
+ *   - recoup treatment             (recoupTreatments map)
+ *
+ * When `resolved` is undefined the function behaves exactly as before (all
+ * pre-Step-4 call sites remain correct with no changes).
  */
 export function calculateFromParsedTerms(
   parsedTerms: ParsedDealTerms,
   actuals: CalculatorActuals,
+  resolved?: ResolvedAssumptions,
 ): ExtendedCalcResult {
-  const warnings: CalculationWarning[] = [];
+  // Prepend assumption-resolution warnings so they appear before engine warnings.
+  const warnings: CalculationWarning[] = resolved ? [...resolved.warnings] : [];
 
   // ── 1. Raw actuals ────────────────────────────────────────────────────────
 
   const grossRaw = actuals.ticketSales.reduce((s, t) => s + t.gross, 0);
   const fees = actuals.ticketSales.reduce((s, t) => s + t.fees, 0);
-  const compAdj = computeCompGrossAdjustment(actuals.comps);
+  // Use resolved comp gross mode when assumptions are present; fall back to
+  // the default countsTowardGross filter otherwise.
+  const compAdj = resolved
+    ? computeResolvedCompGrossAdjustment(actuals.comps, resolved)
+    : computeCompGrossAdjustment(actuals.comps);
   const grossBasis = grossRaw + compAdj;
   const netBasis = grossBasis - fees;
   const tickets =
@@ -150,21 +176,66 @@ export function calculateFromParsedTerms(
 
   // ── 4. Expense allowance ──────────────────────────────────────────────────
 
-  const baseDeal = parsedTerms.baseDeal;
-  const caps = extractDealCaps(baseDeal);
-  const { allowedExpenses, allowedExpensesNote } = computeAllowedExpenses(
-    actuals.expenses,
-    caps.expenseCap,
-    caps.hospitalityCap,
-  );
+  // Apply manual deal value overrides before cap extraction. ParsedDealTerms
+  // is never mutated; overrides are applied as a local shallow copy.
+  const baseDeal = resolved
+    ? applyManualDealOverrides(parsedTerms.baseDeal, parsedTerms.baseDeal, resolved)
+    : parsedTerms.baseDeal;
+
+  const rawCaps = extractDealCaps(baseDeal);
+  // Manual cap overrides from assumptions take precedence over parsed caps.
+  const caps = {
+    expenseCap: resolved?.manualExpenseCap ?? rawCaps.expenseCap,
+    hospitalityCap: resolved?.manualHospitalityCap ?? rawCaps.hospitalityCap,
+  };
+
+  let allowedExpenses: number;
+  let allowedExpensesNote: string | undefined;
+
+  if (resolved && resolved.expenseMode !== "recorded") {
+    // Manual total override or signed adjustment: compute a scalar pre-cap base,
+    // then apply only the expenseCap (hospitalityCap is a line-level concept and
+    // does not apply to a manually-entered aggregate total).
+    const { resolvedBase, note } = computeResolvedExpenseBase(
+      actuals.expenses,
+      resolved,
+    );
+    const capApplied =
+      caps.expenseCap != null && resolvedBase > caps.expenseCap;
+    allowedExpenses =
+      caps.expenseCap != null ? Math.min(resolvedBase, caps.expenseCap) : resolvedBase;
+    const parts: string[] = [];
+    if (note) parts.push(note);
+    if (capApplied)
+      parts.push(
+        `Expense cap of $${caps.expenseCap!.toLocaleString("en-US")} applied`,
+      );
+    allowedExpensesNote = parts.length > 0 ? parts.join("; ") : undefined;
+  } else {
+    // Default path: filter by absorbedByVenue, then apply caps (including the
+    // hospitalityCap line-level split). Identical to pre-Step-4 behaviour.
+    ({ allowedExpenses, allowedExpensesNote } = computeAllowedExpenses(
+      actuals.expenses,
+      caps.expenseCap,
+      caps.hospitalityCap,
+    ));
+  }
 
   // ── 5. Bonus evaluation ───────────────────────────────────────────────────
 
-  const { earned, notTriggered, bonusTotal } = evaluateBonusRules(
+  const { earned, notTriggered, bonusTotal: rawBonusTotal } = evaluateBonusRules(
     parsedTerms.bonusRules,
     { grossBasis, netBasis, tickets, venueCapacity: actuals.venueCapacity },
     warnings,
+    resolved,
   );
+
+  // Apply stacking mode and any manual bonus override from assumptions.
+  // When no assumptions are present, applyBonusResolution defaults to summing
+  // all earned bonuses (allow_stacking), matching legacy behaviour exactly.
+  const bonusTotal = resolved
+    ? applyBonusResolution(earned, resolved)
+    : rawBonusTotal;
 
   const earnedBonusSteps: CalculationStep[] = earned.map((b) => ({
     label: b.label,
@@ -212,6 +283,112 @@ export function calculateFromParsedTerms(
     bonusesApplied: earned,
     bonusesNotTriggered: notTriggered,
   };
+}
+
+// ─── Manual deal value override application ───────────────────────────────────
+
+/**
+ * Returns a local (non-mutating) copy of baseDeal with manual overrides applied.
+ *
+ * Handles:
+ *   - manualGuaranteeAmount → replaces guaranteeAmount on flat / vs deals
+ *   - manualPercentage      → replaces percentage on pct_gross / pct_net / vs deals
+ *   - percentageBasisOverride → rewrites a vs deal's upside.type
+ *     (used when percentage_basis_unclear was open and user picked gross/net)
+ *
+ * Cap overrides (manualExpenseCap, manualHospitalityCap) are handled separately
+ * in the caps object above; they are not applied here to avoid double-application.
+ */
+function applyManualDealOverrides(
+  originalBaseDeal: BaseDeal,
+  baseDeal: BaseDeal,
+  resolved: ResolvedAssumptions,
+): BaseDeal {
+  switch (baseDeal.dealType) {
+    case "flat": {
+      const g = resolved.manualGuaranteeAmount ?? baseDeal.guaranteeAmount;
+      if (g === baseDeal.guaranteeAmount) return baseDeal;
+      return { ...baseDeal, guaranteeAmount: g };
+    }
+
+    case "percentage_of_gross": {
+      const p = resolved.manualPercentage ?? baseDeal.percentage;
+      if (p === baseDeal.percentage) return baseDeal;
+      return { ...baseDeal, percentage: p };
+    }
+
+    case "percentage_of_net": {
+      const p = resolved.manualPercentage ?? baseDeal.percentage;
+      if (p === baseDeal.percentage) return baseDeal;
+      return { ...baseDeal, percentage: p };
+    }
+
+    case "door":
+      // Door deals have no guarantee or percentage fields to override.
+      return baseDeal;
+
+    case "vs": {
+      let deal = baseDeal;
+      if (
+        resolved.manualGuaranteeAmount !== undefined &&
+        resolved.manualGuaranteeAmount !== deal.guaranteeAmount
+      ) {
+        deal = { ...deal, guaranteeAmount: resolved.manualGuaranteeAmount };
+      }
+
+      // Rewrite upside percentage if manual percentage is set.
+      if (
+        resolved.manualPercentage !== undefined &&
+        (deal.upside.type === "percentage_of_net" ||
+          deal.upside.type === "percentage_of_gross")
+      ) {
+        deal = {
+          ...deal,
+          upside: { ...deal.upside, percentage: resolved.manualPercentage },
+        };
+      }
+
+      // Rewrite upside type if percentage basis override is set.
+      // Only applies to the simple (non-tiered, non-walkout-pot) variants.
+      if (
+        resolved.percentageBasisOverride !== undefined &&
+        (deal.upside.type === "percentage_of_net" ||
+          deal.upside.type === "percentage_of_gross")
+      ) {
+        const currentPct =
+          deal.upside.type === "percentage_of_net" ||
+          deal.upside.type === "percentage_of_gross"
+            ? (deal.upside as { percentage: number }).percentage
+            : 0;
+        if (resolved.percentageBasisOverride === "percentage_of_gross") {
+          deal = {
+            ...deal,
+            upside: { type: "percentage_of_gross", percentage: currentPct },
+          };
+        } else if (resolved.percentageBasisOverride === "percentage_of_net") {
+          const existingUpside = deal.upside as Extract<
+            VsUpside,
+            { type: "percentage_of_net" }
+          > & { percentage: number };
+          deal = {
+            ...deal,
+            upside: {
+              type: "percentage_of_net",
+              percentage: currentPct,
+              ...(existingUpside.expenseCap !== undefined
+                ? { expenseCap: existingUpside.expenseCap }
+                : {}),
+              ...(existingUpside.hospitalityCap !== undefined
+                ? { hospitalityCap: existingUpside.hospitalityCap }
+                : {}),
+            },
+          };
+        }
+      }
+
+      return deal;
+    }
+  }
 }
 
 // ─── Formula dispatch ─────────────────────────────────────────────────────────
@@ -379,10 +556,12 @@ type BonusEvalContext = {
 /**
  * Evaluates each BonusRule against the show's actuals.
  *
- * All earned bonuses are summed (default stacking behaviour). If an open
- * bonus_stacking_unclear flag is present on the parsed terms, Module 3 will
- * eventually offer stacking assumption options; for now we sum and emit no
- * warning (the flag itself is the Module 2 signal).
+ * Stacking is NOT applied here — the returned `bonusTotal` is always the sum
+ * of all earned bonuses. The caller applies resolved.bonusStackingMode via
+ * applyBonusResolution() after this function returns.
+ *
+ * When `resolved.bonusBasisOverride` is set and a capacity_threshold_bonus has
+ * `capacityBasis = "unclear"`, the override basis is used to evaluate that bonus.
  *
  * Sellout and capacity-threshold bonuses require venueCapacity. When absent,
  * a missing_required_value warning is added and the bonus is reported as
@@ -392,6 +571,7 @@ function evaluateBonusRules(
   rules: BonusRule[],
   ctx: BonusEvalContext,
   warnings: CalculationWarning[],
+  resolved?: ResolvedAssumptions,
 ): { earned: BonusDetail[]; notTriggered: BonusDetail[]; bonusTotal: number } {
   const earned: BonusDetail[] = [];
   const notTriggered: BonusDetail[] = [];
@@ -435,7 +615,24 @@ function evaluateBonusRules(
       }
 
       case "capacity_threshold_bonus": {
-        if (ctx.venueCapacity == null) {
+        // When capacityBasis = "unclear" and the user has selected a basis
+        // override, apply it. Otherwise fall through to the rule's own basis.
+        const effectiveBasis =
+          rule.capacityBasis === "unclear" && resolved?.bonusBasisOverride
+            ? resolved.bonusBasisOverride
+            : rule.capacityBasis;
+
+        if (effectiveBasis === "paid_attendance") {
+          // Evaluate against raw ticket count (not as a fraction of capacity).
+          const hit = ctx.tickets >= rule.thresholdCapacityPct;
+          (hit ? earned : notTriggered).push({
+            label: rule.label,
+            amount: rule.amount,
+            reason: hit
+              ? `${ctx.tickets} tickets ≥ ${rule.thresholdCapacityPct} (paid attendance basis)`
+              : `${ctx.tickets} tickets < ${rule.thresholdCapacityPct} (paid attendance basis)`,
+          });
+        } else if (ctx.venueCapacity == null) {
           warnings.push({
             type: "missing_required_value",
             message: `Capacity threshold bonus "${rule.label}" cannot be evaluated — venue capacity is unknown.`,
