@@ -29,7 +29,16 @@ import {
   formatShowDateFull,
 } from "@/lib/format";
 import type { Settlement, Recoup } from "@/db/schema";
-import type { CalculationWarning } from "@/lib/settlement/types";
+import type {
+  CalculationWarning,
+  ParsedDealTerms,
+  BaseDeal,
+  BonusRule,
+  FormulaAdjustmentRule,
+  AmbiguityFlag,
+  AmbiguitySeverity,
+} from "@/lib/settlement/types";
+import { parseLegacyDealToParsedTerms } from "@/lib/settlement/adapters";
 import { Logomark } from "@/components/brand/logo";
 
 const RECOUP_LABELS: Record<Recoup["category"], string> = {
@@ -70,6 +79,7 @@ export default async function SettlePage({
     expenses,
     venueCapacity: data.venue?.capacity ?? undefined,
   });
+  const parsedTerms = parseLegacyDealToParsedTerms(deal);
   const grossSoFar = ticketSales.reduce((sum, t) => sum + t.gross, 0);
   const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
   const totalExpenses = expenses
@@ -129,6 +139,7 @@ export default async function SettlePage({
       )}
 
       <div className="space-y-6 mt-6">
+        <DealInterpretationSection parsedTerms={parsedTerms} />
         {!calc.supported ? (
           <UnsupportedDeal
             dealType={calc.dealType}
@@ -442,16 +453,6 @@ function UnsupportedDeal({
             />
           </div>
 
-          {deal?.dealNotesFreetext && (
-            <div className="mt-6">
-              <div className="eyebrow text-[10px] text-ink-500 mb-2">
-                Deal notes (free text — what Mariana actually trusts)
-              </div>
-              <div className="text-[12.5px] text-ink-800 bg-canvas-soft rounded-lg p-4 ring-1 ring-ink-200/60 leading-relaxed">
-                {deal.dealNotesFreetext}
-              </div>
-            </div>
-          )}
         </CardContent>
       </Card>
 
@@ -636,6 +637,296 @@ function CalcNotesSection({ warnings }: { warnings: CalculationWarning[] }) {
           <span className="text-[12.5px] text-amber-900 leading-snug">
             {w.message}
           </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── Step 6B: Deal Interpretation (Module 2) ─────────────────────────────────
+
+function DealInterpretationSection({
+  parsedTerms,
+}: {
+  parsedTerms: ParsedDealTerms;
+}) {
+  const {
+    baseDeal,
+    bonusRules,
+    formulaAdjustments,
+    recoupRules,
+    ambiguityFlags,
+    dealSummary,
+    sourceRefs,
+  } = parsedTerms;
+  const hasSourceExcerpt = (sourceRefs[0]?.excerpt ?? "").trim().length > 0;
+
+  return (
+    <Card>
+      <CardHeader>
+        <div>
+          <CardTitle>Deal interpretation</CardTitle>
+          <CardDescription>
+            Derived from existing structured deal fields.{" "}
+            {hasSourceExcerpt
+              ? "Deal notes are shown for comparison — not yet AI-parsed."
+              : "No deal notes on file; summary synthesized from structured columns."}
+          </CardDescription>
+        </div>
+        {ambiguityFlags.length > 0 && (
+          <PlainBadge variant="amber">
+            {ambiguityFlags.length} flag
+            {ambiguityFlags.length === 1 ? "" : "s"}
+          </PlainBadge>
+        )}
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {/* Deal summary / source excerpt */}
+        <div>
+          <div className="eyebrow text-[10px] text-ink-400 mb-1.5">
+            {hasSourceExcerpt
+              ? "Deal notes (shown for comparison, not yet AI-parsed)"
+              : "System-generated summary"}
+          </div>
+          <div
+            className="text-[13px] text-ink-700 bg-canvas-soft rounded-lg px-4 py-3 ring-1 ring-ink-200/50 leading-relaxed"
+            style={hasSourceExcerpt ? { fontStyle: "italic" } : undefined}
+          >
+            {dealSummary}
+          </div>
+        </div>
+
+        {/* Base deal key terms */}
+        <ParsedBaseDealTerms baseDeal={baseDeal} />
+
+        {/* Bonus rules */}
+        {bonusRules.length > 0 && <ParsedBonusRules rules={bonusRules} />}
+
+        {/* Formula adjustments — always amber notices (none implemented yet) */}
+        {formulaAdjustments.length > 0 && (
+          <ParsedFormulaAdjustments adjustments={formulaAdjustments} />
+        )}
+
+        {/* Recoup rules (legacy data always empty; shown if future LLM path populates) */}
+        {recoupRules.length > 0 && (
+          <div>
+            <div className="eyebrow text-[10px] text-ink-400 mb-1.5">
+              Recoup rules ({recoupRules.length})
+            </div>
+            <div className="text-[12.5px] text-ink-500">
+              {recoupRules.length} recoup rule
+              {recoupRules.length === 1 ? "" : "s"} parsed from deal sources.
+            </div>
+          </div>
+        )}
+
+        {/* Ambiguity flags */}
+        {ambiguityFlags.length > 0 && (
+          <ParsedAmbiguityFlags flags={ambiguityFlags} />
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function ParsedBaseDealTerms({ baseDeal }: { baseDeal: BaseDeal }) {
+  const fmt = (n: number) => formatMoney(n);
+  const pct = (n: number) => `${(n * 100).toFixed(0)}%`;
+
+  type Term = { label: string; value: string };
+  const terms: Term[] = [];
+
+  switch (baseDeal.dealType) {
+    case "flat":
+      terms.push({ label: "Type", value: "Flat guarantee" });
+      terms.push({ label: "Guarantee", value: fmt(baseDeal.guaranteeAmount) });
+      break;
+    case "percentage_of_gross":
+      terms.push({ label: "Type", value: "Percentage of gross" });
+      terms.push({ label: "Percentage", value: pct(baseDeal.percentage) });
+      break;
+    case "percentage_of_net":
+      terms.push({ label: "Type", value: "Percentage of net" });
+      terms.push({ label: "Percentage", value: pct(baseDeal.percentage) });
+      if (baseDeal.expenseCap != null)
+        terms.push({ label: "Expense cap", value: fmt(baseDeal.expenseCap) });
+      if (baseDeal.hospitalityCap != null)
+        terms.push({
+          label: "Hospitality cap",
+          value: fmt(baseDeal.hospitalityCap),
+        });
+      break;
+    case "vs": {
+      terms.push({ label: "Type", value: "Guarantee vs percentage" });
+      terms.push({ label: "Guarantee", value: fmt(baseDeal.guaranteeAmount) });
+      const u = baseDeal.upside;
+      if (u.type === "percentage_of_net") {
+        terms.push({ label: "Upside", value: `${pct(u.percentage)} of net` });
+        if (u.expenseCap != null)
+          terms.push({ label: "Expense cap", value: fmt(u.expenseCap) });
+        if (u.hospitalityCap != null)
+          terms.push({
+            label: "Hospitality cap",
+            value: fmt(u.hospitalityCap),
+          });
+      } else if (u.type === "percentage_of_gross") {
+        terms.push({ label: "Upside", value: `${pct(u.percentage)} of gross` });
+      } else if (u.type === "tiered_percentage_of_net") {
+        terms.push({
+          label: "Upside",
+          value: `Tiered % of net (${u.tiers.length} tiers)`,
+        });
+      } else if (u.type === "tiered_percentage_of_gross") {
+        terms.push({
+          label: "Upside",
+          value: `Tiered % of gross (${u.tiers.length} tiers)`,
+        });
+      } else if (u.type === "walkout_pot") {
+        terms.push({ label: "Upside", value: "Walkout pot" });
+      }
+      break;
+    }
+    case "door":
+      terms.push({ label: "Type", value: "Door deal" });
+      if (baseDeal.expenseCap != null)
+        terms.push({ label: "Expense cap", value: fmt(baseDeal.expenseCap) });
+      if (baseDeal.hospitalityCap != null)
+        terms.push({
+          label: "Hospitality cap",
+          value: fmt(baseDeal.hospitalityCap),
+        });
+      break;
+  }
+
+  return (
+    <div>
+      <div className="eyebrow text-[10px] text-ink-400 mb-2">
+        Parsed key terms
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {terms.map((t) => (
+          <div key={t.label}>
+            <div className="text-[10.5px] text-ink-400">{t.label}</div>
+            <div className="text-[13px] font-mono tabular text-ink-900 mt-0.5">
+              {t.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function ParsedBonusRules({ rules }: { rules: BonusRule[] }) {
+  const fmt = (n: number) => formatMoney(n);
+
+  function describeBonus(rule: BonusRule): string {
+    switch (rule.type) {
+      case "gross_threshold_bonus":
+        return `+${fmt(rule.amount)} when gross ≥ ${fmt(rule.thresholdGross)}`;
+      case "net_threshold_bonus":
+        return `+${fmt(rule.amount)} when net ≥ ${fmt(rule.thresholdNet)}`;
+      case "attendance_threshold_bonus":
+        return `+${fmt(rule.amount)} at ${rule.thresholdTickets.toLocaleString()} tickets`;
+      case "capacity_threshold_bonus":
+        return `+${fmt(rule.amount)} at ${(rule.thresholdCapacityPct * 100).toFixed(0)}% capacity`;
+      case "sellout_bonus":
+        return `+${fmt(rule.amount)} on sellout`;
+    }
+  }
+
+  return (
+    <div>
+      <div className="eyebrow text-[10px] text-ink-400 mb-2">
+        Bonus rules ({rules.length})
+      </div>
+      <ul className="space-y-1.5">
+        {rules.map((rule, i) => (
+          <li key={i} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+            <span className="text-[12.5px] text-ink-800">{rule.label}</span>
+            <span className="text-[12px] text-ink-400 font-mono tabular">
+              {describeBonus(rule)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ParsedFormulaAdjustments({
+  adjustments,
+}: {
+  adjustments: FormulaAdjustmentRule[];
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="eyebrow text-[10px] text-ink-400 mb-2">
+        Formula adjustments
+      </div>
+      {adjustments.map((adj, i) => {
+        const typeLabel =
+          adj.type === "tier_ratchet"
+            ? "Tier ratchet"
+            : adj.type === "walkout_pot"
+              ? "Walkout pot"
+              : "Percentage escalator";
+        const detail =
+          adj.type === "tier_ratchet"
+            ? `${adj.tiers.length} tier${adj.tiers.length === 1 ? "" : "s"} · basis: ${adj.basis}`
+            : adj.type === "walkout_pot"
+              ? `${(adj.artistShareAboveBreakeven * 100).toFixed(0)}% above breakeven (${adj.breakevenBasis})`
+              : `${adj.tiers.length} tier${adj.tiers.length === 1 ? "" : "s"} · basis: ${adj.basis}`;
+        return (
+          <div
+            key={i}
+            className="flex items-start gap-2.5 rounded-lg border border-amber-200/70 bg-amber-50/60 px-4 py-3"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-700 mt-0.5 shrink-0" />
+            <div>
+              <div className="text-[12.5px] font-medium text-amber-900">
+                {typeLabel} — not yet applied to this calculation
+              </div>
+              <div className="text-[11.5px] text-amber-700 mt-0.5">{detail}</div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function ParsedAmbiguityFlags({ flags }: { flags: AmbiguityFlag[] }) {
+  const containerStyle: Record<AmbiguitySeverity, string> = {
+    high: "border-rose-200/70 bg-rose-50/50 text-rose-900",
+    medium: "border-amber-200/70 bg-amber-50/50 text-amber-900",
+    low: "border-sky-200/70 bg-sky-50/50 text-sky-900",
+  };
+  const badgeStyle: Record<AmbiguitySeverity, string> = {
+    high: "bg-rose-100 text-rose-700 ring-1 ring-rose-200/60",
+    medium: "bg-amber-100 text-amber-700 ring-1 ring-amber-200/60",
+    low: "bg-sky-100 text-sky-700 ring-1 ring-sky-200/60",
+  };
+
+  return (
+    <div className="space-y-2">
+      <div className="eyebrow text-[10px] text-ink-400 mb-2">
+        Ambiguity flags ({flags.length})
+      </div>
+      {flags.map((flag, i) => (
+        <div
+          key={i}
+          className={`rounded-lg border px-4 py-3 ${containerStyle[flag.severity]}`}
+        >
+          <div className="flex items-center gap-2 mb-1">
+            <span
+              className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-medium uppercase tracking-wide ${badgeStyle[flag.severity]}`}
+            >
+              {flag.severity}
+            </span>
+            <span className="text-[12.5px] font-medium">{flag.title}</span>
+          </div>
+          <p className="text-[12px] leading-snug opacity-80">{flag.evidence}</p>
         </div>
       ))}
     </div>
