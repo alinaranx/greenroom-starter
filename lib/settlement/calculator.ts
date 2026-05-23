@@ -1,13 +1,13 @@
 /**
  * Greenroom Settlement Generalization Layer — ParsedDealTerms Calculation Engine
  *
- * Step 3 of the Greenroom Generalization Spec v1.
+ * Steps 3–5A of the Greenroom Generalization Spec v1.
  *
  * Operates on ParsedDealTerms + actuals (TicketSale[], Expense[], Comp[]) and
  * produces an ExtendedCalcResult. This is the new engine; the legacy path in
  * lib/dealMath.ts calls it after running parseLegacyDealToParsedTerms().
  *
- * Supported deal variants (this step):
+ * Supported deal variants:
  *   flat
  *   percentage_of_gross
  *   percentage_of_net
@@ -24,8 +24,16 @@
  * are parsed and visible but not yet applied. Each produces an
  * "unsupported_formula" warning so the result is transparently partial.
  *
- * Recoups: default to recoup_total = 0 in this step. The legacy adapter
- * always produces empty recoupRules; no assumption UI exists yet.
+ * Recoups (Step 5A): applied from parsedTerms.recoupRules via resolved
+ * assumptions. Treatment for each rule is either concrete (deduct_full,
+ * inside_expense_cap, inside_hospitality_cap, exclude) or resolved from
+ * SelectedSettlementAssumptions. Default for unclear treatment with no
+ * assumption: exclude + warning. Legacy adapter always produces empty
+ * recoupRules so this path is inert for all existing data.
+ *
+ * Assumptions (Step 5A): calculateFromParsedTerms now accepts either a
+ * SelectedSettlementAssumptions (raw Module 3 input, resolved internally)
+ * or a pre-resolved ResolvedAssumptions. When undefined, all defaults apply.
  *
  * Coastal Spell invariant: no hardcoding. The engine calculates from
  * structured ParsedDealTerms. If the result differs from a stored
@@ -39,6 +47,8 @@ import type {
   BaseDeal,
   BonusRule,
   VsUpside,
+  RecoupTreatment,
+  SelectedSettlementAssumptions,
   SettlementCalculationResult,
   CalculationStep,
   CalculationWarning,
@@ -56,10 +66,35 @@ import {
 } from "./formulas";
 import {
   type ResolvedAssumptions,
+  resolveAssumptions,
   computeResolvedExpenseBase,
   computeResolvedCompGrossAdjustment,
   applyBonusResolution,
 } from "./assumptions";
+
+// ─── Assumptions input union ──────────────────────────────────────────────────
+
+/**
+ * The optional third argument to calculateFromParsedTerms.
+ *
+ * Callers may pass either:
+ *   - SelectedSettlementAssumptions: raw Module 3 user selections; the engine
+ *     calls resolveAssumptions() internally before calculation.
+ *   - ResolvedAssumptions: already resolved (e.g. from a direct resolveAssumptions()
+ *     call, or in tests that build a resolved struct directly).
+ *
+ * When undefined, all calculation defaults apply (no assumption overrides).
+ */
+export type AssumptionsInput = SelectedSettlementAssumptions | ResolvedAssumptions;
+
+/**
+ * Runtime type guard. SelectedSettlementAssumptions has a `selections` array;
+ * ResolvedAssumptions has an `expenseMode` string. Both are plain objects with
+ * no prototype markers, so we distinguish by property presence.
+ */
+function isResolvedAssumptions(a: AssumptionsInput): a is ResolvedAssumptions {
+  return "expenseMode" in a;
+}
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -108,26 +143,40 @@ export type ExtendedCalcResult = SettlementCalculationResult & {
  *
  * Called by the legacy calculateSettlement() wrapper in lib/dealMath.ts after
  * the legacy Deal row is adapted via parseLegacyDealToParsedTerms().
- * Can also be called directly once the LLM parsing path (Step 4+) is built.
+ * Can also be called directly once the LLM parsing path exists.
  *
- * `resolved` is optional. When provided (Step 4+), it is produced by
- * resolveAssumptions() in lib/settlement/assumptions.ts and applied to:
+ * `assumptionsInput` is optional. When provided it may be:
+ *   - SelectedSettlementAssumptions: raw user selections from Module 3.
+ *     resolveAssumptions() is called internally; parsedTerms and actuals are
+ *     the inputs so ambiguity flags are read correctly.
+ *   - ResolvedAssumptions: already resolved by the caller. Used as-is.
+ *
+ * Applied to calculation when present:
  *   - comp gross adjustment        (compGrossMode)
  *   - allowed expense base         (expenseMode + manual overrides)
  *   - expense and hospitality caps (manualExpenseCap / manualHospitalityCap)
+ *   - recoup treatment             (recoupTreatments; deduct_full applied post-formula)
  *   - bonus stacking               (bonusStackingMode)
  *   - percentage basis override    (percentageBasisOverride on vs deals)
  *   - manual deal value overrides  (guarantee, percentage, caps)
- *   - recoup treatment             (recoupTreatments map)
  *
- * When `resolved` is undefined the function behaves exactly as before (all
- * pre-Step-4 call sites remain correct with no changes).
+ * When undefined, all defaults apply and behaviour is identical to Steps 1–3.
  */
 export function calculateFromParsedTerms(
   parsedTerms: ParsedDealTerms,
   actuals: CalculatorActuals,
-  resolved?: ResolvedAssumptions,
+  assumptionsInput?: AssumptionsInput,
 ): ExtendedCalcResult {
+  // ── 0. Resolve assumptions ────────────────────────────────────────────────
+  // If the caller passed raw SelectedSettlementAssumptions, run the resolver
+  // now so the rest of the function always works against ResolvedAssumptions.
+  // If already resolved (or undefined), use as-is.
+  const resolved: ResolvedAssumptions | undefined = assumptionsInput
+    ? isResolvedAssumptions(assumptionsInput)
+      ? assumptionsInput
+      : resolveAssumptions(parsedTerms, { expenses: actuals.expenses, comps: actuals.comps }, assumptionsInput)
+    : undefined;
+
   // Prepend assumption-resolution warnings so they appear before engine warnings.
   const warnings: CalculationWarning[] = resolved ? [...resolved.warnings] : [];
 
@@ -179,7 +228,7 @@ export function calculateFromParsedTerms(
   // Apply manual deal value overrides before cap extraction. ParsedDealTerms
   // is never mutated; overrides are applied as a local shallow copy.
   const baseDeal = resolved
-    ? applyManualDealOverrides(parsedTerms.baseDeal, parsedTerms.baseDeal, resolved)
+    ? applyManualDealOverrides(parsedTerms.baseDeal, resolved)
     : parsedTerms.baseDeal;
 
   const rawCaps = extractDealCaps(baseDeal);
@@ -189,35 +238,61 @@ export function calculateFromParsedTerms(
     hospitalityCap: resolved?.manualHospitalityCap ?? rawCaps.hospitalityCap,
   };
 
+  // ── 4a. Recoup pre-computation ────────────────────────────────────────────
+  // Recoup rules are categorised before expense computation because
+  // inside_expense_cap and inside_hospitality_cap treatments add to the
+  // expense pools before cap application.
+  //
+  // Legacy adapter always produces recoupRules = [] so this is a no-op for
+  // all existing data. Only live for future LLM-parsed ParsedDealTerms.
+  const recoupTotals = computeRecoupTotals(parsedTerms, resolved, warnings);
+
   let allowedExpenses: number;
   let allowedExpensesNote: string | undefined;
 
   if (resolved && resolved.expenseMode !== "recorded") {
     // Manual total override or signed adjustment: compute a scalar pre-cap base,
-    // then apply only the expenseCap (hospitalityCap is a line-level concept and
-    // does not apply to a manually-entered aggregate total).
+    // then apply only the expenseCap.
+    //
+    // hospitalityCap is a line-level concept and does not apply to a manually-
+    // entered aggregate total, so it is skipped here.
+    //
+    // inside_hospitality_cap and inside_expense_cap recoups are treated as
+    // additions to the scalar base before expenseCap (best-effort; no
+    // hospitality split is possible when the expense total is manual).
     const { resolvedBase, note } = computeResolvedExpenseBase(
       actuals.expenses,
       resolved,
     );
-    const capApplied =
-      caps.expenseCap != null && resolvedBase > caps.expenseCap;
+    const recoupAddition =
+      recoupTotals.expenseCapAddition + recoupTotals.hospitalityCapAddition;
+    const combinedBase = resolvedBase + recoupAddition;
+    const capApplied = caps.expenseCap != null && combinedBase > caps.expenseCap;
     allowedExpenses =
-      caps.expenseCap != null ? Math.min(resolvedBase, caps.expenseCap) : resolvedBase;
+      caps.expenseCap != null
+        ? Math.min(combinedBase, caps.expenseCap)
+        : combinedBase;
     const parts: string[] = [];
     if (note) parts.push(note);
+    if (recoupAddition > 0)
+      parts.push(
+        `Recoup-as-expense: +$${recoupAddition.toLocaleString("en-US")}`,
+      );
     if (capApplied)
       parts.push(
         `Expense cap of $${caps.expenseCap!.toLocaleString("en-US")} applied`,
       );
     allowedExpensesNote = parts.length > 0 ? parts.join("; ") : undefined;
   } else {
-    // Default path: filter by absorbedByVenue, then apply caps (including the
-    // hospitalityCap line-level split). Identical to pre-Step-4 behaviour.
+    // Default recorded path: filter by absorbedByVenue, apply caps including
+    // the hospitalityCap line-level split. Identical to pre-Step-4 behaviour
+    // when no recoup additions are present.
     ({ allowedExpenses, allowedExpensesNote } = computeAllowedExpenses(
       actuals.expenses,
       caps.expenseCap,
       caps.hospitalityCap,
+      recoupTotals.hospitalityCapAddition,
+      recoupTotals.expenseCapAddition,
     ));
   }
 
@@ -266,23 +341,151 @@ export function calculateFromParsedTerms(
 
   // ── 7. Result ─────────────────────────────────────────────────────────────
 
+  // Apply deduct_full recoup. This is a post-formula deduction from artist
+  // payment. inside_expense_cap and inside_hospitality_cap recoups were
+  // already consumed in step 4a via the expense pool; they are NOT deducted
+  // again here.
+  const deductFull = recoupTotals.deductFullTotal;
+  const preRecoupTotal = output.totalToArtist;
+  const postRecoupTotal = Math.max(0, preRecoupTotal - deductFull);
+
+  if (deductFull > 0 && preRecoupTotal - deductFull < 0) {
+    warnings.push({
+      type: "open_ambiguity",
+      message:
+        `Recoup deduction of $${deductFull.toLocaleString("en-US")} exceeds ` +
+        `the calculated artist payment of $${preRecoupTotal.toLocaleString("en-US")}. ` +
+        "Artist payment has been floored at $0.",
+    });
+  }
+
+  // Build a recoup step to show in the calculation worksheet when relevant.
+  const recoupSteps: CalculationStep[] =
+    deductFull > 0
+      ? [
+          {
+            label: "Recoup deduction",
+            value: -deductFull,
+            note: "Deducted per deal terms (treatment: deduct_full).",
+          },
+        ]
+      : [];
+
   return {
     showId: parsedTerms.showId,
     supported: true,
     dealType: baseDeal.dealType,
-    totalToArtist: round2(output.totalToArtist),
+    totalToArtist: round2(postRecoupTotal),
     grossBoxOffice: grossBasis,
     netBoxOffice: netBasis,
     totalExpensesUsed: allowedExpenses,
-    totalRecoupsUsed: 0,
+    totalRecoupsUsed: deductFull,
     totalBonusUsed: bonusTotal,
-    steps: output.steps,
-    finalFormula: output.finalFormula,
+    steps: [...output.steps, ...recoupSteps],
+    finalFormula:
+      deductFull > 0
+        ? `${output.finalFormula} − recoup ${deductFull} = ${round2(postRecoupTotal)}`
+        : output.finalFormula,
     warnings,
     rawTotalExpenses,
     bonusesApplied: earned,
     bonusesNotTriggered: notTriggered,
   };
+}
+
+// ─── Recoup pre-computation ────────────────────────────────────────────────────
+
+/**
+ * Categorises all recoup rules in parsedTerms and returns three pre-computed
+ * totals consumed by step 4 / step 7 of the calculation engine.
+ *
+ * Treatments:
+ *   deduct_full          → deducted from artist payment AFTER formula output
+ *   inside_expense_cap   → added to the combined expense pool BEFORE expenseCap
+ *   inside_hospitality_cap → added to the hospitality pool BEFORE hospitalityCap
+ *   exclude              → not applied (no-op)
+ *
+ * For unclear treatment, the resolved.recoupTreatments map is consulted.
+ * Default when no resolved or no entry: exclude + open_ambiguity warning.
+ *
+ * Legacy adapter always produces recoupRules = [] so this function is a no-op
+ * for all existing data. Live only for future LLM-parsed ParsedDealTerms.
+ */
+type RecoupTotals = {
+  /** Subtracted from totalToArtist after formula output. */
+  deductFullTotal: number;
+  /** Added to hospitality expense pool before hospitalityCap. */
+  hospitalityCapAddition: number;
+  /** Added to combined expense pool before expenseCap. */
+  expenseCapAddition: number;
+};
+
+function computeRecoupTotals(
+  parsedTerms: ParsedDealTerms,
+  resolved: ResolvedAssumptions | undefined,
+  warnings: CalculationWarning[],
+): RecoupTotals {
+  const totals: RecoupTotals = {
+    deductFullTotal: 0,
+    hospitalityCapAddition: 0,
+    expenseCapAddition: 0,
+  };
+
+  for (const recoup of parsedTerms.recoupRules) {
+    // Determine effective treatment.
+    let treatment: Exclude<RecoupTreatment, "unclear">;
+
+    if (recoup.treatment === "unclear") {
+      const mapped = resolved?.recoupTreatments[recoup.id];
+      if (mapped !== undefined) {
+        treatment = mapped;
+      } else {
+        // No assumption available. Warnings for this case are emitted by
+        // resolveAssumptions() and are already in resolved.warnings (prepended
+        // to the engine's warning list above). When resolved is undefined
+        // entirely, emit the warning directly here.
+        if (!resolved) {
+          warnings.push({
+            type: "open_ambiguity",
+            message:
+              `Recoup "${recoup.label}" has unclear treatment and no assumptions ` +
+              "were provided. Defaulting to exclude — not deducted from artist payment.",
+          });
+        }
+        treatment = "exclude";
+      }
+    } else {
+      treatment = recoup.treatment;
+    }
+
+    if (treatment === "exclude") continue;
+
+    // A recoup with a concrete non-exclude treatment but no amount cannot be
+    // applied. Emit a warning and skip.
+    if (recoup.amount == null) {
+      warnings.push({
+        type: "missing_required_value",
+        message:
+          `Recoup "${recoup.label}" has treatment "${treatment}" but no amount — ` +
+          "cannot apply. Skipped.",
+      });
+      continue;
+    }
+
+    switch (treatment) {
+      case "deduct_full":
+        totals.deductFullTotal += recoup.amount;
+        break;
+      case "inside_expense_cap":
+        totals.expenseCapAddition += recoup.amount;
+        break;
+      case "inside_hospitality_cap":
+        totals.hospitalityCapAddition += recoup.amount;
+        break;
+    }
+  }
+
+  return totals;
 }
 
 // ─── Manual deal value override application ───────────────────────────────────
@@ -300,7 +503,6 @@ export function calculateFromParsedTerms(
  * in the caps object above; they are not applied here to avoid double-application.
  */
 function applyManualDealOverrides(
-  originalBaseDeal: BaseDeal,
   baseDeal: BaseDeal,
   resolved: ResolvedAssumptions,
 ): BaseDeal {
@@ -488,27 +690,37 @@ function extractDealCaps(baseDeal: BaseDeal): {
 
 /**
  * Computes allowed expenses by:
- *   1. Applying hospitalityCap to hospitality-category expenses.
- *   2. Adding capped hospitality to all other non-absorbed expenses.
+ *   1. Applying hospitalityCap to the hospitality-category expense pool
+ *      (optionally augmented by recoup amounts treated as hospitality).
+ *   2. Adding capped hospitality to all other non-absorbed expenses
+ *      (optionally augmented by recoup amounts treated as capped expense).
  *   3. Applying expenseCap to the combined total.
  *
- * Using the expense `category` field to identify hospitality is feasible
- * because all expense rows carry a category. A note is returned when
- * either cap was actually triggered.
+ * `recoupInHospitality` and `recoupInExpense` are additions from recoup rules
+ * whose treatment is inside_hospitality_cap or inside_expense_cap respectively.
+ * They are 0 (inert) when no such recoup rules exist. Both default to 0 so
+ * all existing call sites without recoup additions continue to work unchanged.
+ *
+ * A note is returned when any cap was actually triggered or when recoup
+ * additions are non-zero.
  */
 function computeAllowedExpenses(
   expenses: Expense[],
   expenseCap: number | undefined,
   hospitalityCap: number | undefined,
+  recoupInHospitality: number = 0,
+  recoupInExpense: number = 0,
 ): { allowedExpenses: number; allowedExpensesNote: string | undefined } {
   const nonAbsorbed = expenses.filter((e) => !e.absorbedByVenue);
 
-  const hospRaw = nonAbsorbed
-    .filter((e) => e.category === "hospitality")
-    .reduce((s, e) => s + e.amount, 0);
-  const otherRaw = nonAbsorbed
-    .filter((e) => e.category !== "hospitality")
-    .reduce((s, e) => s + e.amount, 0);
+  const hospRaw =
+    nonAbsorbed
+      .filter((e) => e.category === "hospitality")
+      .reduce((s, e) => s + e.amount, 0) + recoupInHospitality;
+  const otherRaw =
+    nonAbsorbed
+      .filter((e) => e.category !== "hospitality")
+      .reduce((s, e) => s + e.amount, 0) + recoupInExpense;
 
   const hospCapped =
     hospitalityCap != null ? Math.min(hospRaw, hospitalityCap) : hospRaw;
@@ -520,6 +732,14 @@ function computeAllowedExpenses(
   const expCapApplied = expenseCap != null && combined > expenseCap;
 
   const parts: string[] = [];
+  if (recoupInHospitality > 0)
+    parts.push(
+      `Recoup-as-hospitality: +$${recoupInHospitality.toLocaleString("en-US")}`,
+    );
+  if (recoupInExpense > 0)
+    parts.push(
+      `Recoup-as-expense: +$${recoupInExpense.toLocaleString("en-US")}`,
+    );
   if (hospCapApplied)
     parts.push(
       `Hospitality capped at $${hospitalityCap!.toLocaleString("en-US")}`,
