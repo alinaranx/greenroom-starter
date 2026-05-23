@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Check,
   AlertTriangle,
+  Info,
   Mail,
   Pencil,
   XCircle,
@@ -28,6 +29,7 @@ import {
   formatShowDateFull,
 } from "@/lib/format";
 import type { Settlement, Recoup } from "@/db/schema";
+import type { CalculationWarning } from "@/lib/settlement/types";
 import { Logomark } from "@/components/brand/logo";
 
 const RECOUP_LABELS: Record<Recoup["category"], string> = {
@@ -531,6 +533,11 @@ function SupportedSettlement({
         )}
       </div>
 
+      {/* Calculation notes (warnings / default-assumption notice) */}
+      {calc.warnings.length > 0 && (
+        <CalcNotesSection warnings={calc.warnings} />
+      )}
+
       {/* Worksheet breakdown */}
       <Card accent="brand">
         <CardHeader>
@@ -601,6 +608,37 @@ function SupportedSettlement({
         </Card>
       )}
     </>
+  );
+}
+
+function CalcNotesSection({ warnings }: { warnings: CalculationWarning[] }) {
+  const hasDefaultAssumptions = warnings.some(
+    (w) => w.type === "open_ambiguity",
+  );
+  const otherWarnings = warnings.filter((w) => w.type !== "open_ambiguity");
+
+  return (
+    <div className="flex flex-col gap-2">
+      {hasDefaultAssumptions && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-sky-200/70 bg-sky-50/60 px-4 py-3">
+          <Info className="h-3.5 w-3.5 text-sky-700 mt-0.5 shrink-0" />
+          <span className="text-[12.5px] text-sky-900 leading-snug">
+            Default assumptions used — review before sharing.
+          </span>
+        </div>
+      )}
+      {otherWarnings.map((w, i) => (
+        <div
+          key={i}
+          className="flex items-start gap-2.5 rounded-lg border border-amber-200/70 bg-amber-50/60 px-4 py-3"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 text-amber-700 mt-0.5 shrink-0" />
+          <span className="text-[12.5px] text-amber-900 leading-snug">
+            {w.message}
+          </span>
+        </div>
+      ))}
+    </div>
   );
 }
 

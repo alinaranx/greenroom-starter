@@ -20,6 +20,7 @@
  */
 
 import type { Deal, Expense, TicketSale, Comp, Bonus } from "@/db/schema";
+import type { CalculationWarning } from "./settlement/types";
 import { parseLegacyDealToParsedTerms } from "./settlement/adapters";
 import {
   calculateFromParsedTerms,
@@ -42,6 +43,17 @@ export type SettlementCalculation =
       bonusesApplied: { label: string; amount: number; reason: string }[];
       // Bonuses that exist on the deal but didn't trigger (helpful context).
       bonusesNotTriggered: { label: string; amount: number; reason: string }[];
+      /**
+       * Engine warnings for this calculation (Step 6A+).
+       * Populated from the formula-registry engine; always present, may be empty.
+       *
+       * Types:
+       *   "unsupported_formula"   — a formula adjustment is present but not applied
+       *   "missing_required_value"— a bonus couldn't be evaluated (e.g. no capacity)
+       *   "open_ambiguity"        — a default assumption was used (no selection made)
+       *   "manual_adjustment_used"— a manual value was selected but no value provided
+       */
+      warnings: CalculationWarning[];
     }
   | {
       supported: false;
@@ -155,5 +167,6 @@ function toSettlementCalculation(
     finalFormula: result.finalFormula,
     bonusesApplied: result.bonusesApplied,
     bonusesNotTriggered: result.bonusesNotTriggered,
+    warnings: result.warnings,
   };
 }
