@@ -1,34 +1,32 @@
 /**
  * Deal calculation logic for the in-app settlement tool.
  *
- * IMPORTANT — DELIBERATELY INCOMPLETE.
+ * Public API is unchanged from v1. Internally this is now a compatibility
+ * wrapper: it adapts the legacy Deal row to ParsedDealTerms and delegates
+ * to the new formula-registry engine in lib/settlement/calculator.ts.
  *
- * This is the existing Greenroom settlement engine. It was built early in
- * the company's life, when most deals were flat guarantees. It currently
- * handles two deal types end-to-end:
+ * Supported deal types (Step 3):
+ *   flat, percentage_of_gross, percentage_of_net,
+ *   vs (percentage_of_net upside), vs (percentage_of_gross upside), door
  *
- *   1. flat                 — $X guaranteed, optional sellout bonus
- *   2. percentage_of_gross  — X% of gross, no expense deductions, optional sellout bonus
+ * Not yet supported (returns { supported: false }):
+ *   vs with tiered upside, vs with walkout pot upside
  *
- * For both, it reads `bonusesJson` and applies bonuses where it can — but
- * only the structured ones. Bonuses that exist only in `dealNotesFreetext`
- * are invisible to this engine.
+ * Formula adjustments (tier_ratchet etc.) are parsed and warned about but
+ * not applied. The result will include a warning in the steps/formula.
  *
- * It does NOT handle:
- *
- *   - vs deals (guarantee vs % of net, whichever greater)
- *   - percentage_of_net deals (with expense deductions)
- *   - door deals
- *   - recoups (those flow separately through the settlement record)
- *   - tier ratchets (would need vs-deal support first)
- *   - comps that count toward gross
- *
- * For unsupported deals, the tool returns { supported: false } and the UI
- * shows the "this deal type isn't yet supported" empty state. About 82% of
- * Greenroom's customers default to spreadsheets because of this.
+ * The existing `parseBonuses` export is unchanged — the show detail page
+ * uses it to display legacy bonus badges from bonusesJson.
  */
 
-import type { Deal, Expense, TicketSale, Bonus } from "@/db/schema";
+import type { Deal, Expense, TicketSale, Comp, Bonus } from "@/db/schema";
+import { parseLegacyDealToParsedTerms } from "./settlement/adapters";
+import {
+  calculateFromParsedTerms,
+  type ExtendedCalcResult,
+} from "./settlement/calculator";
+
+// ─── Public types (unchanged) ─────────────────────────────────────────────────
 
 export type SettlementCalculation =
   | {
@@ -51,16 +49,32 @@ export type SettlementCalculation =
       dealType: Deal["dealType"];
     };
 
-interface CalcInput {
+/**
+ * Inputs to calculateSettlement().
+ *
+ * `comps` is a new optional field. Existing callers that omit it get the
+ * same result as before (comp gross adjustment = 0). When comps are passed,
+ * any comp where countsTowardGross=true is added to gross at face value.
+ */
+export interface CalcInput {
   deal: Deal;
   ticketSales: TicketSale[];
   expenses: Expense[];
+  comps?: Comp[];
   // Capacity is needed to evaluate sellout bonuses. Optional — if omitted,
   // sellout bonuses are reported as "can't determine".
   venueCapacity?: number;
   ticketsSold?: number;
 }
 
+// ─── Public functions (unchanged signatures) ──────────────────────────────────
+
+/**
+ * Parses bonuses_json from a legacy Deal row.
+ * Used by the show detail page to display structured bonus badges.
+ * Returns the legacy Bonus[] type (from db/schema.ts); the new engine
+ * uses BonusRule[] via ParsedDealTerms instead.
+ */
 export function parseBonuses(deal: Deal): Bonus[] {
   if (!deal.bonusesJson) return [];
   try {
@@ -71,191 +85,75 @@ export function parseBonuses(deal: Deal): Bonus[] {
   }
 }
 
+/**
+ * Calculates artist settlement from a legacy Deal row + show actuals.
+ *
+ * Internally:
+ *   1. Adapts Deal → ParsedDealTerms via parseLegacyDealToParsedTerms().
+ *   2. Runs the new formula-registry engine via calculateFromParsedTerms().
+ *   3. Converts the ExtendedCalcResult back to the existing SettlementCalculation
+ *      shape so all current UI imports continue to work without modification.
+ */
 export function calculateSettlement(input: CalcInput): SettlementCalculation {
-  const { deal, ticketSales, expenses, venueCapacity, ticketsSold } = input;
+  const { deal, ticketSales, expenses, comps, venueCapacity, ticketsSold } =
+    input;
 
-  const grossBoxOffice = ticketSales.reduce((sum, t) => sum + t.gross, 0);
-  const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
-  const netBoxOffice = grossBoxOffice - totalFees;
-  const totalExpenses = expenses
-    .filter((e) => !e.absorbedByVenue)
-    .reduce((sum, e) => sum + e.amount, 0);
+  const parsedTerms = parseLegacyDealToParsedTerms(deal);
 
-  const tickets =
-    ticketsSold ?? ticketSales.reduce((sum, t) => sum + (t.qty ?? 0), 0);
+  const result = calculateFromParsedTerms(parsedTerms, {
+    ticketSales,
+    expenses,
+    comps,
+    venueCapacity,
+    ticketsSold,
+  });
 
-  // ---------- flat guarantee ----------
-  if (deal.dealType === "flat") {
-    if (deal.guaranteeAmount == null) {
-      return {
-        supported: false,
-        reason: "Flat deal is missing a guarantee amount.",
-        dealType: deal.dealType,
-      };
-    }
-    const bonusResult = applyBonuses(parseBonuses(deal), {
-      gross: grossBoxOffice,
-      tickets,
-      capacity: venueCapacity,
-    });
-
-    return {
-      supported: true,
-      grossBoxOffice,
-      netBoxOffice,
-      totalExpenses,
-      totalToArtist: deal.guaranteeAmount + bonusResult.totalApplied,
-      steps: [
-        {
-          label: "Flat guarantee",
-          value: deal.guaranteeAmount,
-          note: "No expense deductions. The guarantee is the floor.",
-        },
-        ...bonusResult.applied.map((b) => ({
-          label: b.label,
-          value: b.amount,
-          note: b.reason,
-        })),
-      ],
-      finalFormula: bonusResult.applied.length
-        ? `flat ${deal.guaranteeAmount} + bonuses ${bonusResult.totalApplied} = ${(deal.guaranteeAmount + bonusResult.totalApplied).toFixed(2)}`
-        : `flat guarantee = ${deal.guaranteeAmount}`,
-      bonusesApplied: bonusResult.applied,
-      bonusesNotTriggered: bonusResult.notTriggered,
-    };
-  }
-
-  // ---------- percentage of gross ----------
-  if (deal.dealType === "percentage_of_gross") {
-    if (deal.percentage == null) {
-      return {
-        supported: false,
-        reason: "Percentage-of-gross deal is missing a percentage.",
-        dealType: deal.dealType,
-      };
-    }
-    const payout = grossBoxOffice * deal.percentage;
-    const bonusResult = applyBonuses(parseBonuses(deal), {
-      gross: grossBoxOffice,
-      tickets,
-      capacity: venueCapacity,
-    });
-
-    return {
-      supported: true,
-      grossBoxOffice,
-      netBoxOffice,
-      totalExpenses,
-      totalToArtist: payout + bonusResult.totalApplied,
-      steps: [
-        { label: "Gross box office", value: grossBoxOffice },
-        {
-          label: `× ${(deal.percentage * 100).toFixed(0)}%`,
-          value: payout,
-          note: "Percentage of gross — no expense deductions.",
-        },
-        ...bonusResult.applied.map((b) => ({
-          label: b.label,
-          value: b.amount,
-          note: b.reason,
-        })),
-      ],
-      finalFormula: bonusResult.applied.length
-        ? `gross × ${deal.percentage} + bonuses = ${(payout + bonusResult.totalApplied).toFixed(2)}`
-        : `gross × ${deal.percentage} = ${payout.toFixed(2)}`,
-      bonusesApplied: bonusResult.applied,
-      bonusesNotTriggered: bonusResult.notTriggered,
-    };
-  }
-
-  // ---------- everything else: not supported ----------
-  const friendlyName: Record<Deal["dealType"], string> = {
-    flat: "Flat guarantee",
-    percentage_of_gross: "Percentage of gross",
-    percentage_of_net: "Percentage of net",
-    vs: "Vs deal (guarantee vs %)",
-    door: "Door deal",
-  };
-
-  return {
-    supported: false,
-    dealType: deal.dealType,
-    reason:
-      `${friendlyName[deal.dealType]} deals aren't supported in the in-app tool yet. ` +
-      `Power users at venues like The Crescent default to spreadsheets for these.`,
-  };
+  return toSettlementCalculation(result, deal);
 }
 
-/** Evaluate a list of bonuses against the show's actual numbers. */
-function applyBonuses(
-  bonuses: Bonus[],
-  ctx: { gross: number; tickets: number; capacity?: number },
-) {
-  const applied: { label: string; amount: number; reason: string }[] = [];
-  const notTriggered: { label: string; amount: number; reason: string }[] = [];
+// ─── Compatibility conversion ─────────────────────────────────────────────────
 
-  for (const b of bonuses) {
-    if (b.type === "gross_threshold") {
-      if (ctx.gross >= b.threshold) {
-        applied.push({
-          label: b.label,
-          amount: b.amount,
-          reason: `Gross ${ctx.gross.toLocaleString()} ≥ ${b.threshold.toLocaleString()}`,
-        });
-      } else {
-        notTriggered.push({
-          label: b.label,
-          amount: b.amount,
-          reason: `Gross ${ctx.gross.toLocaleString()} < ${b.threshold.toLocaleString()}`,
-        });
-      }
-    } else if (b.type === "sellout") {
-      if (ctx.capacity != null && ctx.tickets >= ctx.capacity * 0.95) {
-        applied.push({
-          label: b.label,
-          amount: b.amount,
-          reason: `${ctx.tickets} of ${ctx.capacity} sold`,
-        });
-      } else {
-        notTriggered.push({
-          label: b.label,
-          amount: b.amount,
-          reason:
-            ctx.capacity != null
-              ? `${ctx.tickets} of ${ctx.capacity} sold (sellout = ≥95%)`
-              : `Capacity unknown — can't evaluate`,
-        });
-      }
-    } else if (b.type === "attendance_threshold") {
-      if (ctx.tickets >= b.threshold) {
-        applied.push({
-          label: b.label,
-          amount: b.amount,
-          reason: `${ctx.tickets} ≥ ${b.threshold}`,
-        });
-      } else {
-        notTriggered.push({
-          label: b.label,
-          amount: b.amount,
-          reason: `${ctx.tickets} < ${b.threshold}`,
-        });
-      }
-    } else if (b.type === "tier_ratchet") {
-      // Tier ratchets fundamentally change the percentage structure. The
-      // current engine only supports flat % of gross — we can't apply a
-      // ratcheting structure on top of it without knowing which deal type
-      // it's modifying. Report as not-applicable.
-      notTriggered.push({
-        label: b.label,
-        amount: 0,
-        reason: "Tier ratchets need vs-deal or % of net support — not yet handled",
-      });
-    }
+/**
+ * Maps an ExtendedCalcResult to the legacy SettlementCalculation shape.
+ *
+ * Key mappings:
+ *   totalExpenses  → rawTotalExpenses (uncapped sum of non-absorbed expenses,
+ *                    matching legacy behaviour where this field was always
+ *                    the raw total regardless of expense caps)
+ *   supported      → discriminated union
+ */
+function toSettlementCalculation(
+  result: ExtendedCalcResult,
+  deal: Deal,
+): SettlementCalculation {
+  if (!result.supported) {
+    const reason =
+      result.warnings
+        .filter(
+          (w) =>
+            w.type === "missing_required_value" ||
+            w.type === "unsupported_formula",
+        )
+        .map((w) => w.message)
+        .join(" ") ||
+      `${deal.dealType} deals aren't supported in the in-app tool yet.`;
+
+    return {
+      supported: false,
+      reason,
+      dealType: deal.dealType,
+    };
   }
 
   return {
-    applied,
-    notTriggered,
-    totalApplied: applied.reduce((s, b) => s + b.amount, 0),
+    supported: true,
+    grossBoxOffice: result.grossBoxOffice,
+    netBoxOffice: result.netBoxOffice,
+    totalExpenses: result.rawTotalExpenses,
+    totalToArtist: result.totalToArtist,
+    steps: result.steps,
+    finalFormula: result.finalFormula,
+    bonusesApplied: result.bonusesApplied,
+    bonusesNotTriggered: result.bonusesNotTriggered,
   };
 }
