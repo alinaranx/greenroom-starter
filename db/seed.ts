@@ -34,10 +34,19 @@ import {
   comps,
   expenses,
   settlements,
+  dealSources,
+  parsedDealTermsTable,
   type Bonus,
   type Recoup,
   type SettlementStage,
+  type Deal,
 } from "./schema";
+import { parseLegacyDealToParsedTerms } from "../lib/settlement/adapters";
+import type {
+  ParsedDealTerms,
+  AmbiguityFlag,
+  RecoupRule,
+} from "../lib/settlement/types";
 
 // -------- Deterministic RNG --------
 function makeRng(seed: number) {
@@ -852,6 +861,8 @@ function dateOffset(days: number): string {
 async function main() {
   console.log("🌱 Seeding 18-month Greenroom dataset…");
 
+  await db.delete(parsedDealTermsTable);
+  await db.delete(dealSources);
   await db.delete(settlements);
   await db.delete(expenses);
   await db.delete(comps);
@@ -1428,6 +1439,357 @@ async function main() {
       "Disputed by WME (Daniel Hwang) on 3/18 over the $900 marketing recoup. Marcus authorized additional $720 to resolve, but the formal revision hasn't been pushed back into the system yet. Final agreed: $12,285 (vs originally calculated $11,565). See email thread for context. Going forward: deal emails must specify marketing recoup as inside or outside expense cap.",
   });
 
+  // -------- Build DealSource and ParsedDealTerms records --------
+  //
+  // For every show: one internal_note DealSource from dealNotesFreetext, plus
+  // ParsedDealTerms generated via the legacy adapter.
+  //
+  // Coastal Spell gets two additional email DealSource records and an
+  // enhanced ParsedDealTerms with a RecoupRule and extra ambiguity flags
+  // that capture the marketing recoup dispute narrative.
+  //
+  // The first past Quiet Houses show gets one additional email DealSource
+  // (two sources total for that show).
+
+  const dealSourcesToInsert: (typeof dealSources.$inferInsert)[] = [];
+  const parsedTermsToInsert: (typeof parsedDealTermsTable.$inferInsert)[] = [];
+
+  // Pass 1: internal_note source + adapter-derived ParsedDealTerms for every show.
+  for (const show of showsToInsert) {
+    const showId = show.id as string;
+    const showDate = show.date as string;
+    const deal = dealsToInsert.find((d) => d.showId === showId);
+    if (!deal) continue;
+
+    const noteSourceId = `src_note_${showId}`;
+    dealSourcesToInsert.push({
+      id: noteSourceId,
+      showId,
+      sourceType: "internal_note",
+      title: "Deal notes (internal)",
+      rawText: (deal.dealNotesFreetext as string | null) ?? `${deal.dealType} deal`,
+      sourceDate: showDate,
+      createdAt: showDate,
+    });
+
+    // Adapter needs a full Deal row. The insert object carries all required
+    // fields (nullable columns as explicit null), so casting is safe.
+    const parsedTerms = parseLegacyDealToParsedTerms(deal as unknown as Deal);
+
+    const enriched: ParsedDealTerms = {
+      ...parsedTerms,
+      id: `pdt_${showId}`,
+      showId,
+      sourceRefs: [{ sourceId: noteSourceId, excerpt: (deal.dealNotesFreetext as string | undefined) ?? undefined }],
+    };
+
+    parsedTermsToInsert.push({
+      id: enriched.id,
+      showId: enriched.showId,
+      termsJson: JSON.stringify(enriched),
+      createdAt: showDate,
+      updatedAt: showDate,
+    });
+  }
+
+  // Pass 2: Coastal Spell — 2 email sources + enhanced ParsedDealTerms.
+  // The two email sources represent the original deal offer and the subsequent
+  // dispute reply that exposed the ambiguity in marketing recoup treatment.
+  //
+  // IMPORTANT: we find the actual show by artist + date rather than relying on
+  // the coastalShowId constant. This prevents email sources from being created
+  // with a show_id that does not exist in showsToInsert if the injection ever
+  // changes its hardcoded ID.
+  {
+    const coastalShow = showsToInsert.find(
+      (s) => s.artistId === "art_coastal_spell" && s.date === coastalDate,
+    );
+    if (!coastalShow) {
+      console.warn(
+        "   WARN: Coastal Spell dispute show (art_coastal_spell, " +
+          coastalDate +
+          ") not found in showsToInsert — skipping email source seeding",
+      );
+    }
+    if (!coastalShow) throw new Error("Coastal Spell show missing from showsToInsert — aborting to avoid orphan sources");
+    const showId = coastalShow.id as string;
+
+    // Email 1: Original deal confirmation from Andrea Pelletier at WME.
+    // Includes "listed categories" language (sound, lights, production, marketing)
+    // which is the root cause of the expense_cap_scope ambiguity, plus the
+    // marketing recoup pre-deduction language that sparked the dispute.
+    const email1Id = `src_email1_${showId}`;
+    const email1Date = "2025-02-10";
+    dealSourcesToInsert.push({
+      id: email1Id,
+      showId,
+      sourceType: "email",
+      title: "Andrea Pelletier (WME) — original deal offer (Feb 10)",
+      rawText: [
+        "Hi Mariana,",
+        "",
+        "Here are the confirmed deal terms for Coastal Spell at The Crescent, March 14:",
+        "",
+        "$5,000 guarantee vs 80% of net after production expenses (sound, lights, production, marketing), whichever is greater. Expense cap $2,500. Hospitality cap $500.",
+        "",
+        "Bonus: +$1,000 if gross exceeds $25,000.",
+        "",
+        "Marketing recoup of $900 pre-deducted from gross.",
+        "",
+        "Let me know if you have questions.",
+        "",
+        "– Andrea Pelletier, WME",
+      ].join("\n"),
+      sourceDate: email1Date,
+      createdAt: email1Date,
+    });
+
+    // Email 2: Daniel Hwang's dispute email contesting recoup treatment.
+    // His interpretation: the $900 marketing recoup should be inside the
+    // expense cap, not a gross-level pre-deduction.
+    const email2Id = `src_email2_${showId}`;
+    const email2Date = "2025-03-18";
+    dealSourcesToInsert.push({
+      id: email2Id,
+      showId,
+      sourceType: "email",
+      title: "Daniel Hwang (WME) — recoup dispute (Mar 18)",
+      rawText: [
+        "Mariana,",
+        "",
+        "I've reviewed the Coastal Spell settlement and there's an issue with the $900 marketing recoup.",
+        "",
+        "Andrea's email mentioned it as a 'pre-deduction from gross,' but our understanding was that marketing recoup language in deals of this type means it's subject to the expense cap — not an off-the-top gross deduction. The distinction matters here because it changes the net basis for the 80% calculation.",
+        "",
+        "We're disputing this line. Please revise the settlement to treat the marketing recoup as inside the $2,500 expense cap.",
+        "",
+        "– Daniel Hwang, WME",
+      ].join("\n"),
+      sourceDate: email2Date,
+      createdAt: email2Date,
+    });
+
+    // Enhance the already-generated ParsedDealTerms for Coastal Spell.
+    // The adapter gave us: vs deal, expense_cap_scope_unclear flag, bonus rule.
+    // We add:
+    //   - RecoupRule for the marketing $900 (treatment: unclear)
+    //   - source_terms_conflict flag (two emails disagree on recoup treatment)
+    //   - recoup_treatment_unclear flag (drives Module 3 assumption prompt)
+    //   - Updated sourceRefs to cover both emails + the internal note
+    const existingPdt = parsedTermsToInsert.find((p) => p.showId === showId);
+    if (existingPdt) {
+      const base = JSON.parse(existingPdt.termsJson as string) as ParsedDealTerms;
+      const noteSourceId = `src_note_${showId}`;
+
+      const recoupFlagId = `pdt_${showId}_flag_recoup`;
+      const conflictFlagId = `pdt_${showId}_flag_conflict`;
+
+      const recoupRule: RecoupRule = {
+        id: `recoup_rule_${showId}_marketing`,
+        category: "marketing",
+        label: "Marketing pre-show ad spend ($900)",
+        amount: 900,
+        treatment: "unclear",
+        ambiguity: { flagId: recoupFlagId, type: "recoup_treatment_unclear" },
+        sourceRefs: [
+          { sourceId: email1Id, excerpt: "Marketing recoup of $900 pre-deducted from gross." },
+        ],
+      };
+
+      const conflictFlag: AmbiguityFlag = {
+        id: conflictFlagId,
+        showId,
+        type: "source_terms_conflict",
+        affectedArea: "source_conflict",
+        severity: "high",
+        title: "Marketing recoup treatment conflicts between emails",
+        evidence:
+          "Email 1 (Andrea Pelletier, Feb 10) describes the $900 marketing recoup as 'pre-deducted from gross.' " +
+          "Email 2 (Daniel Hwang, Mar 18) disputes this, arguing the recoup should be inside the $2,500 expense cap. " +
+          "The two sources disagree on whether the recoup reduces gross (before the 80% net calculation) or counts as an expense inside the cap.",
+        sourceRefs: [{ sourceId: email1Id }, { sourceId: email2Id }],
+        assumptionGroup: "recoup_treatment",
+        status: "open",
+      };
+
+      const recoupTreatmentFlag: AmbiguityFlag = {
+        id: recoupFlagId,
+        showId,
+        type: "recoup_treatment_unclear",
+        affectedArea: "recoup",
+        severity: "high",
+        title: "Marketing recoup treatment unclear",
+        evidence:
+          "The deal email says the $900 marketing recoup is 'pre-deducted from gross,' but this language is ambiguous. " +
+          "It may mean the recoup reduces gross box office before the 80% net calculation, or it may be shorthand for an expense-cap recoup. " +
+          "The artist team (Daniel Hwang, WME) is disputing the gross-deduction interpretation.",
+        sourceRefs: [{ sourceId: email1Id }],
+        assumptionGroup: "recoup_treatment",
+        status: "open",
+      };
+
+      const enhanced: ParsedDealTerms = {
+        ...base,
+        recoupRules: [recoupRule],
+        ambiguityFlags: [...base.ambiguityFlags, conflictFlag, recoupTreatmentFlag],
+        sourceRefs: [
+          { sourceId: noteSourceId },
+          { sourceId: email1Id, excerpt: "Original deal offer from WME (Andrea Pelletier)" },
+          { sourceId: email2Id, excerpt: "Recoup dispute from WME (Daniel Hwang)" },
+        ],
+      };
+
+      existingPdt.termsJson = JSON.stringify(enhanced);
+      existingPdt.updatedAt = email2Date; // updated when dispute email was added
+    }
+  }
+
+  // Pass 3: Quiet Houses first past show — add one email DealSource.
+  // This makes the first Quiet Houses settlement a multi-source show for
+  // demonstration purposes without adding any ambiguity flags.
+  {
+    const quietHousesArtistId = "art_the_quiet_houses";
+    const quietHousesShows = showsToInsert
+      .filter(
+        (s) =>
+          s.artistId === quietHousesArtistId &&
+          new Date(s.date as string) < TODAY,
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.date as string).getTime() -
+          new Date(b.date as string).getTime(),
+      );
+
+    if (quietHousesShows.length > 0) {
+      const firstShow = quietHousesShows[0];
+      const showId = firstShow.id as string;
+      const showDate = firstShow.date as string;
+      const deal = dealsToInsert.find((d) => d.showId === showId);
+
+      if (deal) {
+        const emailId = `src_email_qh_${showId}`;
+        const noteText = (deal.dealNotesFreetext as string | null) ?? `${deal.dealType} deal`;
+        dealSourcesToInsert.push({
+          id: emailId,
+          showId,
+          sourceType: "email",
+          title: "Agent email — The Quiet Houses deal confirmation",
+          rawText: [
+            "Hi Mariana,",
+            "",
+            "Confirming deal terms for The Quiet Houses at The Crescent:",
+            "",
+            noteText,
+            "",
+            "Let me know if anything needs clarification.",
+            "",
+            "Best,",
+          ].join("\n"),
+          sourceDate: showDate,
+          createdAt: showDate,
+        });
+
+        // Update the ParsedDealTerms sourceRefs to include the email.
+        const existingPdt = parsedTermsToInsert.find((p) => p.showId === showId);
+        if (existingPdt) {
+          const base = JSON.parse(existingPdt.termsJson as string) as ParsedDealTerms;
+          const enhanced: ParsedDealTerms = {
+            ...base,
+            sourceRefs: [
+              ...base.sourceRefs,
+              { sourceId: emailId, excerpt: "Email deal confirmation from agent" },
+            ],
+          };
+          existingPdt.termsJson = JSON.stringify(enhanced);
+        }
+      }
+    }
+  }
+
+  // -------- Pre-insert referential integrity check --------
+  //
+  // Verifies three invariants before any data touches the DB:
+  //   1. Every deal_sources.show_id exists in showsToInsert
+  //   2. Every parsed_deal_terms.show_id exists in showsToInsert
+  //   3. Every sourceRef in parsed_deal_terms.terms_json that is NOT a
+  //      legacy_deal: adapter reference points to a DealSource that (a) exists
+  //      in dealSourcesToInsert and (b) belongs to the same show
+  //
+  // Throws on the first violation so the seed never writes inconsistent data.
+  {
+    const showIdSet = new Set(showsToInsert.map((s) => s.id as string));
+
+    // Index DealSources by showId → Set<sourceId>
+    const sourcesByShow = new Map<string, Set<string>>();
+    for (const ds of dealSourcesToInsert) {
+      const sid = ds.showId as string;
+      if (!sourcesByShow.has(sid)) sourcesByShow.set(sid, new Set());
+      sourcesByShow.get(sid)!.add(ds.id as string);
+    }
+
+    // 1. deal_sources orphans
+    const orphanSources = dealSourcesToInsert.filter(
+      (ds) => !showIdSet.has(ds.showId as string),
+    );
+    if (orphanSources.length > 0) {
+      const examples = orphanSources
+        .slice(0, 5)
+        .map((s) => `${s.id}→${s.showId}`)
+        .join(", ");
+      throw new Error(
+        `INTEGRITY: ${orphanSources.length} deal_sources reference unknown show_ids: ${examples}`,
+      );
+    }
+
+    // 2. parsed_deal_terms orphans
+    const orphanTerms = parsedTermsToInsert.filter(
+      (pdt) => !showIdSet.has(pdt.showId as string),
+    );
+    if (orphanTerms.length > 0) {
+      const examples = orphanTerms
+        .slice(0, 5)
+        .map((p) => `${p.id}→${p.showId}`)
+        .join(", ");
+      throw new Error(
+        `INTEGRITY: ${orphanTerms.length} parsed_deal_terms reference unknown show_ids: ${examples}`,
+      );
+    }
+
+    // 3. source_refs inside parsed_deal_terms.terms_json
+    let badRefCount = 0;
+    const badRefExamples: string[] = [];
+    for (const pdt of parsedTermsToInsert) {
+      const showId = pdt.showId as string;
+      const terms = JSON.parse(pdt.termsJson as string) as ParsedDealTerms;
+      const validSourceIds = sourcesByShow.get(showId) ?? new Set<string>();
+
+      for (const ref of terms.sourceRefs) {
+        // Skip adapter-internal legacy_deal: references — they are provenance
+        // pointers to the original Deal row, not DealSource FK references.
+        if (ref.sourceId.startsWith("legacy_deal:")) continue;
+        if (!validSourceIds.has(ref.sourceId)) {
+          badRefCount++;
+          if (badRefExamples.length < 5) {
+            badRefExamples.push(
+              `pdt(show=${showId}) sourceRef=${ref.sourceId} not in deal_sources for that show`,
+            );
+          }
+        }
+      }
+    }
+    if (badRefCount > 0) {
+      throw new Error(
+        `INTEGRITY: ${badRefCount} sourceRefs in parsed_deal_terms point to missing/wrong-show deal_sources:\n  ${badRefExamples.join("\n  ")}`,
+      );
+    }
+
+    console.log(
+      `   ✓ Integrity: ${dealSourcesToInsert.length} deal_sources, ` +
+        `${parsedTermsToInsert.length} parsed_deal_terms — 0 orphans, 0 bad sourceRefs`,
+    );
+  }
+
   // Bulk insert
   console.log(`   Inserting ${showsToInsert.length} shows…`);
   const chunkArr = <T>(arr: T[], size: number): T[][] =>
@@ -1439,6 +1801,8 @@ async function main() {
   for (const c of chunkArr(compsToInsert, 50)) await db.insert(comps).values(c);
   for (const c of chunkArr(expensesToInsert, 50)) await db.insert(expenses).values(c);
   for (const c of chunkArr(settlementsToInsert, 50)) await db.insert(settlements).values(c);
+  for (const c of chunkArr(dealSourcesToInsert, 50)) await db.insert(dealSources).values(c);
+  for (const c of chunkArr(parsedTermsToInsert, 50)) await db.insert(parsedDealTermsTable).values(c);
 
   // BC11 finalization: artist's priorShowCount left stale despite many shows
   for (const bc of breadcrumbsToFinalize) {
@@ -1458,6 +1822,42 @@ async function main() {
   const recoupCount = settlementsToInsert.filter((s) => s.recoupsJson).length;
   const bonusCount = dealsToInsert.filter((d) => d.bonusesJson).length;
 
+  // Ambiguity flag counts across all ParsedDealTerms
+  const ambiguityCountsByType: Record<string, number> = {};
+  for (const pdt of parsedTermsToInsert) {
+    const terms = JSON.parse(pdt.termsJson as string) as ParsedDealTerms;
+    for (const flag of terms.ambiguityFlags) {
+      ambiguityCountsByType[flag.type] = (ambiguityCountsByType[flag.type] ?? 0) + 1;
+    }
+  }
+  const totalAmbiguityFlags = Object.values(ambiguityCountsByType).reduce((s, n) => s + n, 0);
+
+  // Count shows with multiple DealSource records
+  const sourcesByShowCount = dealSourcesToInsert.reduce<Record<string, number>>((acc, s) => {
+    acc[s.showId as string] = (acc[s.showId as string] ?? 0) + 1;
+    return acc;
+  }, {});
+  const multiSourceShows = Object.values(sourcesByShowCount).filter((n) => n > 1).length;
+
+  // -------- Post-insert SQL referential integrity check --------
+  // Independent DB-level confirmation that the in-memory check above was
+  // accurate. Uses the raw libsql client to run COUNT(*) queries against
+  // the actual tables — not the in-memory arrays.
+  const r1 = await client.execute(
+    "SELECT COUNT(*) as cnt FROM deal_sources WHERE show_id NOT IN (SELECT id FROM shows)",
+  );
+  const r2 = await client.execute(
+    "SELECT COUNT(*) as cnt FROM parsed_deal_terms WHERE show_id NOT IN (SELECT id FROM shows)",
+  );
+  const orphanSourcesDb = Number(r1.rows[0]?.cnt ?? 0);
+  const orphanTermsDb = Number(r2.rows[0]?.cnt ?? 0);
+  if (orphanSourcesDb > 0 || orphanTermsDb > 0) {
+    throw new Error(
+      `POST-INSERT INTEGRITY FAILURE: ${orphanSourcesDb} orphan deal_sources, ` +
+        `${orphanTermsDb} orphan parsed_deal_terms in DB`,
+    );
+  }
+
   console.log("✅ Seeded:");
   console.log(`   1 venue, 2 users`);
   console.log(`   ${AGENCIES.length} agencies, ${AGENT_DEFS.length} agents`);
@@ -1469,6 +1869,10 @@ async function main() {
   console.log(`   ${settlementsToInsert.length} settlements (${Object.entries(stageCounts).map(([k, v]) => `${k}:${v}`).join(", ")})`);
   console.log(`   ${recoupCount} settlements have recoup line items`);
   console.log(`   ${bonusCount} deals have structured bonuses`);
+  console.log(`   ${dealSourcesToInsert.length} DealSource records (${multiSourceShows} shows with multiple sources)`);
+  console.log(`   ${parsedTermsToInsert.length} ParsedDealTerms records`);
+  console.log(`   ${totalAmbiguityFlags} ambiguity flags total (${Object.entries(ambiguityCountsByType).map(([k, v]) => `${k}:${v}`).join(", ")})`);
+  console.log(`   ✓ DB integrity: 0 orphan deal_sources, 0 orphan parsed_deal_terms`);
   console.log(`   1 named dispute (Coastal Spell, March 2025) injected for narrative continuity`);
 }
 

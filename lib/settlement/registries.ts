@@ -423,6 +423,13 @@ export const AMBIGUITY_TYPE_REGISTRY: Record<AmbiguityType, AmbiguityTypeMeta> =
       defaultSeverity: "medium",
       assumptionGroup: "expense_adjustment",
     },
+    expense_cap_scope_unclear: {
+      type: "expense_cap_scope_unclear",
+      label: "Expense cap scope unclear",
+      affectedArea: "expenses",
+      defaultSeverity: "medium",
+      assumptionGroup: "expense_cap_scope",
+    },
     comp_gross_treatment_unclear: {
       type: "comp_gross_treatment_unclear",
       label: "Comp gross treatment unclear",
@@ -477,6 +484,17 @@ export const ASSUMPTION_REGISTRY: Record<
       id: "deduct_full_recoup",
       label: "Deduct full recoup",
       calculationEffect: "Full recoup amount is deducted from artist payment.",
+    },
+    {
+      /**
+       * PLACEHOLDER — not yet implemented.
+       * Reserves the option ID for a future negotiated custom recoup amount.
+       * No UI, no resolver logic, no calculator integration in Phase A.
+       */
+      id: "custom_recoup_amount",
+      label: "Negotiated adjustment",
+      requiresManualValue: true,
+      calculationEffect: "PLACEHOLDER — not yet implemented.",
     },
   ],
 
@@ -647,6 +665,22 @@ export const ASSUMPTION_REGISTRY: Record<
       calculationEffect: "Replace parsed hospitality_cap with the entered value.",
     },
   ],
+
+  expense_cap_scope: [
+    {
+      id: "all_expenses",
+      label: "All pass-through expenses",
+      calculationEffect:
+        "All non-absorbed expenses are included in the expense cap calculation.",
+    },
+    {
+      id: "negotiated_expense_adjustment",
+      label: "Negotiated adjustment",
+      requiresManualValue: true,
+      calculationEffect:
+        "Use the entered amount as the agreed expense total. Any deal expense cap is still applied on top.",
+    },
+  ],
 } as const;
 
 // ─── Risk Display Registry ────────────────────────────────────────────────────
@@ -698,6 +732,11 @@ export const RISK_DISPLAY_REGISTRY: Partial<
   },
   expense_total_treatment_unclear: {
     title: "Expense treatment unclear",
+    affectedArea: "Expenses",
+    defaultSeverity: "medium",
+  },
+  expense_cap_scope_unclear: {
+    title: "Expense cap scope unclear",
     affectedArea: "Expenses",
     defaultSeverity: "medium",
   },

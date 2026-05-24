@@ -181,6 +181,32 @@ export type ResolvedAssumptions = {
    */
   tierBasisOverride?: TierBasisOverride;
 
+  // ── Expense cap scope ────────────────────────────────────────────────────────
+  /**
+   * Which expenses are eligible to count toward the expense cap.
+   *
+   *   "all_expenses"           — all non-absorbed expenses (default)
+   *   "listed_categories_only" — only categories explicitly named in the deal
+   *                              (kept for backward compat; not shown in new UI)
+   *   "negotiated_adjustment"  — use negotiatedExpenseAmount as the flat expense
+   *                              basis; any deal expense cap still applies on top
+   *
+   * Applies in the recorded expense path only (expenseMode = "recorded").
+   * Manual override paths are not filtered — the user entered the total directly.
+   */
+  expenseCapScope: "all_expenses" | "listed_categories_only" | "negotiated_adjustment";
+  /**
+   * When expenseCapScope = "listed_categories_only": the category strings to
+   * include in the cap calculation. Populated by the future LLM parsing path.
+   * When undefined, the engine falls back to EXPENSE_CAP_LISTED_CATEGORIES_FALLBACK.
+   */
+  listedCategories?: string[];
+  /**
+   * When expenseCapScope = "negotiated_adjustment": the agreed expense amount
+   * entered by the user. Used as the expense basis before cap application.
+   */
+  negotiatedExpenseAmount?: number;
+
   // ── Percentage basis ─────────────────────────────────────────────────────────
   /**
    * When present, overrides the percentage basis on a vs deal whose
@@ -239,6 +265,7 @@ export function resolveAssumptions(
 
   const expenseFields = resolveExpenseMode(sel, warnings);
   const compFields = resolveCompGrossMode(sel, warnings);
+  const expenseCapScopeFields = resolveExpenseCapScope(sel);
   const recoupTreatments = resolveRecoupTreatments(parsedTerms, sel, warnings);
   const bonusFields = resolveBonusAssumptions(
     parsedTerms.ambiguityFlags,
@@ -256,6 +283,7 @@ export function resolveAssumptions(
   return {
     ...expenseFields,
     ...compFields,
+    ...expenseCapScopeFields,
     recoupTreatments,
     ...bonusFields,
     ...(tierBasisOverride !== undefined ? { tierBasisOverride } : {}),
@@ -263,6 +291,40 @@ export function resolveAssumptions(
     ...manualDealValues,
     warnings,
   };
+}
+
+// ─── Expense cap scope resolution ────────────────────────────────────────────
+
+/**
+ * Resolves which expenses are eligible for the expense cap.
+ *
+ * Default: "all_expenses" (all non-absorbed). No warning on default — this is
+ * the standard path. "listed_categories_only" triggers category filtering in
+ * the engine; specific categories come from the future LLM parsing path
+ * (listedCategories), with a documented fallback constant for demo use.
+ */
+function resolveExpenseCapScope(
+  sel: AssumptionSelection[],
+): Pick<ResolvedAssumptions, "expenseCapScope" | "listedCategories" | "negotiatedExpenseAmount"> {
+  const selection = findSelection(sel, "expense_cap_scope");
+  if (!selection) return { expenseCapScope: "all_expenses" };
+  switch (selection.selectedOption) {
+    case "all_expenses":
+      return { expenseCapScope: "all_expenses" };
+    case "listed_categories_only":
+      // listedCategories is not yet populated — the LLM parsing path is not
+      // built. The engine will fall back to EXPENSE_CAP_LISTED_CATEGORIES_FALLBACK.
+      return { expenseCapScope: "listed_categories_only" };
+    case "negotiated_expense_adjustment":
+      return {
+        expenseCapScope: "negotiated_adjustment",
+        ...(selection.manualValue != null
+          ? { negotiatedExpenseAmount: selection.manualValue }
+          : {}),
+      };
+    default:
+      return { expenseCapScope: "all_expenses" };
+  }
 }
 
 // ─── Expense mode resolution ──────────────────────────────────────────────────

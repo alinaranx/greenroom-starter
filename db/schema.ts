@@ -8,6 +8,7 @@
  */
 
 import { sqliteTable, text, integer, real } from "drizzle-orm/sqlite-core";
+import type { DealSourceType } from "@/lib/settlement/types";
 
 // -------- Users (operator accounts at the venue) --------
 
@@ -281,6 +282,45 @@ export const settlements = sqliteTable("settlements", {
   notes: text("notes"),
 });
 
+// -------- Deal sources --------
+
+/**
+ * Raw intake documents for a show's deal. One or more per show.
+ * sourceType mirrors DealSourceType from lib/settlement/types.ts.
+ * All timestamps are ISO-8601 text strings (not integer timestamps)
+ * to match the DealSource domain type.
+ */
+export const dealSources = sqliteTable("deal_sources", {
+  id: text("id").primaryKey(),
+  showId: text("show_id")
+    .notNull()
+    .references(() => shows.id),
+  sourceType: text("source_type").$type<DealSourceType>().notNull(),
+  title: text("title"),
+  rawText: text("raw_text").notNull(),
+  sourceDate: text("source_date"),
+  createdAt: text("created_at").notNull(),
+});
+
+// -------- Parsed deal terms --------
+
+/**
+ * Structured deal terms parsed from DealSource records.
+ * One row per show (unique constraint on show_id).
+ * `termsJson` stores a full ParsedDealTerms object as JSON text.
+ * All timestamps are ISO-8601 text strings.
+ */
+export const parsedDealTermsTable = sqliteTable("parsed_deal_terms", {
+  id: text("id").primaryKey(),
+  showId: text("show_id")
+    .notNull()
+    .unique()
+    .references(() => shows.id),
+  termsJson: text("terms_json").notNull(),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 // -------- Type exports for convenience --------
 
 export type User = typeof users.$inferSelect;
@@ -333,3 +373,6 @@ export type Recoup = {
 };
 
 export type SettlementStage = Settlement["status"];
+
+export type DealSourceRow = typeof dealSources.$inferSelect;
+export type ParsedDealTermsRow = typeof parsedDealTermsTable.$inferSelect;

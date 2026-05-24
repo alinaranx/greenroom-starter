@@ -5,7 +5,6 @@ import {
   FileSpreadsheet,
   AlertCircle,
   Clock,
-  TrendingUp,
 } from "lucide-react";
 import { getShowById } from "@/lib/queries";
 import {
@@ -19,13 +18,14 @@ import {
 import { StatusBadge, DealTypeBadge, PlainBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { parseBonuses } from "@/lib/dealMath";
+import { parseLegacyDealToParsedTerms } from "@/lib/settlement/adapters";
 import {
   formatMoney,
   formatMoneyCompact,
   formatShowDateFull,
   relativeShowDate,
 } from "@/lib/format";
-import type { Bonus } from "@/db/schema";
+import { DealTermsCard } from "./deal-terms-card";
 
 const COMP_LABELS: Record<string, string> = {
   artist_gl: "Artist guest list",
@@ -74,6 +74,12 @@ export default async function ShowDetailPage({
     .reduce((s, c) => s + c.count, 0);
 
   const bonuses = deal ? parseBonuses(deal) : [];
+
+  // Use stored ParsedDealTerms when available (DB-backed). Fall back to the
+  // legacy adapter when no DB record exists for this show.
+  const parsedTerms = deal
+    ? (data.parsedTerms ?? parseLegacyDealToParsedTerms(deal))
+    : null;
 
   const isDisputed = settlement?.status === "disputed";
 
@@ -154,108 +160,17 @@ export default async function ShowDetailPage({
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5 mt-2">
-          {/* Deal terms */}
-          <Card className="md:col-span-2">
-            <CardHeader>
-              <div>
-                <CardTitle>Deal terms</CardTitle>
-                <CardDescription>
-                  What was negotiated. Mariana enters this from the email
-                  thread with the agent.
-                </CardDescription>
-              </div>
-              {deal && <DealTypeBadge type={deal.dealType} />}
-            </CardHeader>
-            <CardContent className="space-y-5">
-              {deal ? (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    <Field
-                      label="Guarantee"
-                      mono
-                      value={
-                        deal.guaranteeAmount != null
-                          ? formatMoney(deal.guaranteeAmount)
-                          : "—"
-                      }
-                    />
-                    <Field
-                      label="Percentage"
-                      mono
-                      value={
-                        deal.percentage != null
-                          ? `${(deal.percentage * 100).toFixed(0)}% ${deal.percentageBasis ? `of ${deal.percentageBasis}` : ""}`
-                          : "—"
-                      }
-                    />
-                    <Field
-                      label="Expense cap"
-                      mono
-                      value={
-                        deal.expenseCap != null
-                          ? formatMoney(deal.expenseCap)
-                          : "—"
-                      }
-                    />
-                    <Field
-                      label="Hospitality cap"
-                      mono
-                      value={
-                        deal.hospitalityCap != null
-                          ? formatMoney(deal.hospitalityCap)
-                          : "—"
-                      }
-                    />
-                  </div>
-
-                  {bonuses.length > 0 && (
-                    <div className="rounded-lg ring-1 ring-brand-200/50 bg-brand-50/20 p-4">
-                      <div className="flex items-center gap-1.5 mb-2.5">
-                        <TrendingUp className="h-3.5 w-3.5 text-brand-700" />
-                        <div className="eyebrow text-[10px] text-brand-800">
-                          Bonuses & escalators (structured)
-                        </div>
-                      </div>
-                      <ul className="space-y-2">
-                        {bonuses.map((b, i) => (
-                          <li
-                            key={i}
-                            className="text-[12.5px] text-ink-800 flex items-start gap-2"
-                          >
-                            <BonusBadge type={b.type} />
-                            <span className="leading-relaxed">{b.label}</span>
-                          </li>
-                        ))}
-                      </ul>
-                      <div className="text-[11px] text-ink-400 mt-3 leading-snug">
-                        Stored in{" "}
-                        <code className="font-mono text-[10px] bg-white/80 px-1 py-0.5 rounded ring-1 ring-ink-200/40">
-                          bonuses_json
-                        </code>
-                        . The in-app tool only reads structured bonuses — anything
-                        in the prose below is invisible to it.
-                      </div>
-                    </div>
-                  )}
-
-                  {deal.dealNotesFreetext && (
-                    <div>
-                      <div className="eyebrow text-[10px] text-ink-500 mb-2">
-                        Deal notes (free text — what Mariana actually trusts)
-                      </div>
-                      <div className="text-[13px] text-ink-800 bg-canvas-soft rounded-lg p-4 ring-1 ring-ink-200/50 leading-relaxed font-[450]" style={{ fontStyle: "italic" }}>
-                        {deal.dealNotesFreetext}
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="text-[13px] text-ink-400">
-                  No deal entered yet.
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          {/* Deal terms — Module 1 (source intake toggle) + Module 2 (AI analysis) */}
+          <DealTermsCard
+            deal={deal}
+            dealSources={data.dealSources}
+            parsedTerms={parsedTerms}
+            bonuses={bonuses}
+            grossSoFar={grossSoFar}
+            totalTickets={totalTickets}
+            totalFees={totalFees}
+            totalExpenses={totalExpenses}
+          />
 
           {/* Artist & agent */}
           <Card>
@@ -477,16 +392,3 @@ function MiniStat({
   );
 }
 
-function BonusBadge({ type }: { type: Bonus["type"] }) {
-  const labels: Record<Bonus["type"], string> = {
-    gross_threshold: "gross",
-    sellout: "sellout",
-    attendance_threshold: "attend",
-    tier_ratchet: "ratchet",
-  };
-  return (
-    <span className="inline-flex shrink-0 items-center px-1.5 py-px rounded text-[9px] font-mono uppercase tracking-wider bg-white ring-1 ring-brand-200/50 text-brand-800">
-      {labels[type]}
-    </span>
-  );
-}

@@ -349,6 +349,7 @@ export type AmbiguityType =
   | "recoup_amount_unclear"
   // Actuals treatment
   | "expense_total_treatment_unclear"
+  | "expense_cap_scope_unclear"
   | "comp_gross_treatment_unclear"
   // Source conflict
   | "source_terms_conflict";
@@ -425,6 +426,7 @@ export type ParsedDealTerms = {
 export type AssumptionGroupType =
   | "recoup_treatment"
   | "expense_adjustment"
+  | "expense_cap_scope"
   | "comp_gross_adjustment"
   | "bonus_basis"
   | "bonus_stacking"
@@ -473,6 +475,45 @@ export type CalculationStep = {
   label: string;
   value: number;
   note?: string;
+};
+
+/**
+ * The data source category for a WorksheetLine.
+ * Used by the Module 3 UI to apply source-based styling and grouping.
+ *
+ *   "tickets"    — derived from ticket sales / gross box office
+ *   "deal"       — directly from deal terms (guarantee, percentage, floor)
+ *   "expenses"   — from recorded expense actuals
+ *   "recoup"     — a recoup deduction applied post-formula
+ *   "assumption" — value is driven by a user-selected assumption
+ *   "bonus"      — a bonus evaluation result (earned or not triggered)
+ */
+export type StepSource =
+  | "tickets"
+  | "deal"
+  | "expenses"
+  | "recoup"
+  | "assumption"
+  | "bonus";
+
+/**
+ * An enriched calculation step for the Module 3 worksheet display.
+ * Extends CalculationStep with display metadata used by WorksheetSection.
+ *
+ * `isSubtotal`     — render as a subtotal row (distinct styling)
+ * `isFinal`        — the final artist total line
+ * `isNotTriggered` — a bonus that was evaluated but did not trigger;
+ *                    shown greyed out, not included in totals
+ * `assumptionGroup`— set when the line's value is driven by an assumption;
+ *                    the UI can link it to the relevant Module 3 control
+ */
+export type WorksheetLine = CalculationStep & {
+  id: string;
+  source: StepSource;
+  isSubtotal?: boolean;
+  isFinal?: boolean;
+  isNotTriggered?: boolean;
+  assumptionGroup?: AssumptionGroupType;
 };
 
 /**

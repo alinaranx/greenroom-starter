@@ -16,7 +16,7 @@
  * for those deal types.
  */
 
-import type { CalculationStep } from "./types";
+import type { CalculationStep, WorksheetLine, AssumptionGroupType, StepSource } from "./types";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -49,17 +49,52 @@ export type FormulaContext = {
   earnedBonusTotal: number;
   /** CalculationStep entries for each earned bonus, appended after main steps. */
   earnedBonusSteps: CalculationStep[];
+  /**
+   * Worksheet lines for bonus results (earned + notTriggered), pre-built by
+   * the engine. When present, formula functions splice them into worksheetLines.
+   * When absent (undefined), worksheetLines contains no bonus lines.
+   */
+  worksheetBonusLines?: WorksheetLine[];
+  /**
+   * Set when the expense allowance line is driven by an assumption selection
+   * (e.g. expense_cap_scope = "listed_categories_only"). The worksheet UI uses
+   * this to highlight assumption-controlled lines.
+   */
+  expenseAssumptionGroup?: AssumptionGroupType;
 };
 
 export type FormulaOutput = {
   totalToArtist: number;
   steps: CalculationStep[];
   finalFormula: string;
+  /**
+   * Structured worksheet lines for the Module 3 WorksheetSection UI.
+   * Only covers the formula-specific lines; the engine appends recoup and
+   * final-total lines after formula dispatch in calculator.ts.
+   *
+   * When undefined the legacy `steps` array is used for display (backward
+   * compatibility with existing CalcNotesSection rendering).
+   */
+  worksheetLines?: WorksheetLine[];
 };
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 const pctLabel = (n: number) => `${(n * 100).toFixed(0)}%`;
+
+/** Builds the expense worksheet line, setting source to "assumption" when
+ *  the expense allowance is driven by an assumption group selection. */
+function makeExpenseLine(ctx: FormulaContext): WorksheetLine {
+  const source: StepSource = ctx.expenseAssumptionGroup ? "assumption" : "expenses";
+  return {
+    id: "expenses",
+    label: "Allowed expenses",
+    value: -ctx.allowedExpenses,
+    source,
+    assumptionGroup: ctx.expenseAssumptionGroup,
+    note: ctx.allowedExpensesNote,
+  };
+}
 
 // ─── Formula functions ────────────────────────────────────────────────────────
 
@@ -74,6 +109,16 @@ export function applyFlat(
   ctx: FormulaContext,
 ): FormulaOutput {
   const total = guaranteeAmount + ctx.earnedBonusTotal;
+  const worksheetLines: WorksheetLine[] = [
+    {
+      id: "guarantee",
+      label: "Flat guarantee",
+      value: guaranteeAmount,
+      source: "deal",
+      note: "No expense deductions. The guarantee is the floor.",
+    },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -88,6 +133,7 @@ export function applyFlat(
       ctx.earnedBonusTotal > 0
         ? `flat ${guaranteeAmount} + bonuses ${ctx.earnedBonusTotal} = ${total.toFixed(2)}`
         : `flat guarantee = ${guaranteeAmount}`,
+    worksheetLines,
   };
 }
 
@@ -103,6 +149,18 @@ export function applyPercentageOfGross(
 ): FormulaOutput {
   const payout = ctx.grossBasis * percentage;
   const total = payout + ctx.earnedBonusTotal;
+  const worksheetLines: WorksheetLine[] = [
+    { id: "gross", label: "Gross box office", value: ctx.grossBasis, source: "tickets" },
+    {
+      id: "pct_gross",
+      label: `× ${pctLabel(percentage)}`,
+      value: payout,
+      source: "deal",
+      isSubtotal: true,
+      note: "Percentage of gross — no expense deductions.",
+    },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -118,6 +176,7 @@ export function applyPercentageOfGross(
       ctx.earnedBonusTotal > 0
         ? `gross × ${percentage} + bonuses = ${total.toFixed(2)}`
         : `gross × ${percentage} = ${payout.toFixed(2)}`,
+    worksheetLines,
   };
 }
 
@@ -133,6 +192,15 @@ export function applyPercentageOfNet(
   const netAfterExpenses = ctx.netBasis - ctx.allowedExpenses;
   const payout = Math.max(0, netAfterExpenses * percentage);
   const total = payout + ctx.earnedBonusTotal;
+  const worksheetLines: WorksheetLine[] = [
+    { id: "gross", label: "Gross box office", value: ctx.grossBasis, source: "tickets" },
+    { id: "fees", label: "Less ticketing fees", value: -ctx.fees, source: "tickets" },
+    { id: "net_box_office", label: "Net box office", value: ctx.netBasis, source: "tickets", isSubtotal: true },
+    makeExpenseLine(ctx),
+    { id: "net_after_exp", label: "Net after expenses", value: netAfterExpenses, source: "expenses", isSubtotal: true },
+    { id: "pct_payout", label: `× ${pctLabel(percentage)} of net`, value: payout, source: "deal" },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -151,6 +219,7 @@ export function applyPercentageOfNet(
       ctx.earnedBonusTotal > 0
         ? `(net − expenses) × ${percentage} + bonuses = ${total.toFixed(2)}`
         : `(net − expenses) × ${percentage} = ${payout.toFixed(2)}`,
+    worksheetLines,
   };
 }
 
@@ -171,6 +240,25 @@ export function applyVsPercentageOfNet(
   const base = Math.max(guaranteeAmount, pctPayout);
   const total = base + ctx.earnedBonusTotal;
   const floorApplied = pctPayout < guaranteeAmount;
+  const worksheetLines: WorksheetLine[] = [
+    { id: "gross", label: "Gross box office", value: ctx.grossBasis, source: "tickets" },
+    { id: "fees", label: "Less ticketing fees", value: -ctx.fees, source: "tickets" },
+    { id: "net_box_office", label: "Net box office", value: ctx.netBasis, source: "tickets", isSubtotal: true },
+    makeExpenseLine(ctx),
+    { id: "net_after_exp", label: "Net after expenses", value: netAfterExpenses, source: "expenses", isSubtotal: true },
+    { id: "pct_payout", label: `× ${pctLabel(percentage)} of net`, value: pctPayout, source: "deal" },
+    {
+      id: "guarantee_floor",
+      label: "Guarantee floor",
+      value: guaranteeAmount,
+      source: "deal",
+      note: floorApplied
+        ? `Floor applies — percentage payout ${pctPayout.toFixed(2)} is below the guarantee.`
+        : `Percentage payout ${pctPayout.toFixed(2)} exceeds the guarantee.`,
+    },
+    { id: "base_payout", label: "Base payment (greater of guarantee or pct)", value: base, source: "deal", isSubtotal: true },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -200,6 +288,7 @@ export function applyVsPercentageOfNet(
       ctx.earnedBonusTotal > 0
         ? `max(${guaranteeAmount}, (net − expenses) × ${percentage}) + bonuses = ${total.toFixed(2)}`
         : `max(${guaranteeAmount}, (net − expenses) × ${percentage}) = ${base.toFixed(2)}`,
+    worksheetLines,
   };
 }
 
@@ -220,6 +309,27 @@ export function applyVsPercentageOfGross(
   const base = Math.max(guaranteeAmount, pctPayout);
   const total = base + ctx.earnedBonusTotal;
   const floorApplied = pctPayout < guaranteeAmount;
+  const worksheetLines: WorksheetLine[] = [
+    { id: "gross", label: "Gross box office", value: ctx.grossBasis, source: "tickets" },
+    {
+      id: "pct_gross",
+      label: `× ${pctLabel(percentage)} of gross`,
+      value: pctPayout,
+      source: "deal",
+      note: "No expense deductions.",
+    },
+    {
+      id: "guarantee_floor",
+      label: "Guarantee floor",
+      value: guaranteeAmount,
+      source: "deal",
+      note: floorApplied
+        ? `Floor applies — percentage payout ${pctPayout.toFixed(2)} is below the guarantee.`
+        : `Percentage payout ${pctPayout.toFixed(2)} exceeds the guarantee.`,
+    },
+    { id: "base_payout", label: "Base payment (greater of guarantee or pct)", value: base, source: "deal", isSubtotal: true },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -246,6 +356,7 @@ export function applyVsPercentageOfGross(
       ctx.earnedBonusTotal > 0
         ? `max(${guaranteeAmount}, gross × ${percentage}) + bonuses = ${total.toFixed(2)}`
         : `max(${guaranteeAmount}, gross × ${percentage}) = ${base.toFixed(2)}`,
+    worksheetLines,
   };
 }
 
@@ -258,6 +369,19 @@ export function applyVsPercentageOfGross(
 export function applyDoor(ctx: FormulaContext): FormulaOutput {
   const net = Math.max(0, ctx.grossBasis - ctx.allowedExpenses);
   const total = net + ctx.earnedBonusTotal;
+  const worksheetLines: WorksheetLine[] = [
+    { id: "gross", label: "Gross box office", value: ctx.grossBasis, source: "tickets" },
+    makeExpenseLine(ctx),
+    {
+      id: "net_to_artist",
+      label: "Net to artist (gross − expenses)",
+      value: net,
+      source: "tickets",
+      isSubtotal: true,
+      note: "max(0, gross − allowed expenses)",
+    },
+    ...(ctx.worksheetBonusLines ?? []),
+  ];
   return {
     totalToArtist: total,
     steps: [
@@ -278,5 +402,6 @@ export function applyDoor(ctx: FormulaContext): FormulaOutput {
       ctx.earnedBonusTotal > 0
         ? `max(0, gross − expenses) + bonuses = ${total.toFixed(2)}`
         : `max(0, gross − expenses) = ${net.toFixed(2)}`,
+    worksheetLines,
   };
 }

@@ -20,7 +20,7 @@
  */
 
 import type { Deal, Expense, TicketSale, Comp, Bonus } from "@/db/schema";
-import type { CalculationWarning } from "./settlement/types";
+import type { CalculationWarning, ParsedDealTerms } from "./settlement/types";
 import { parseLegacyDealToParsedTerms } from "./settlement/adapters";
 import {
   calculateFromParsedTerms,
@@ -67,6 +67,11 @@ export type SettlementCalculation =
  * `comps` is a new optional field. Existing callers that omit it get the
  * same result as before (comp gross adjustment = 0). When comps are passed,
  * any comp where countsTowardGross=true is added to gross at face value.
+ *
+ * `storedParsedTerms` — when provided, used instead of running the legacy
+ * adapter. Enables Module 3 to use DB-backed ParsedDealTerms (which may
+ * include richer data such as RecoupRules and multi-source ambiguity flags)
+ * while preserving the same SettlementCalculation output shape.
  */
 export interface CalcInput {
   deal: Deal;
@@ -77,6 +82,13 @@ export interface CalcInput {
   // sellout bonuses are reported as "can't determine".
   venueCapacity?: number;
   ticketsSold?: number;
+  /**
+   * Pre-parsed deal terms from DB. When provided, used instead of running
+   * parseLegacyDealToParsedTerms(deal). Actuals (ticket sales, expenses,
+   * comps) are still sourced from the input, not from ParsedDealTerms.
+   * Falls back to adapter when undefined or null.
+   */
+  storedParsedTerms?: ParsedDealTerms | null;
 }
 
 // ─── Public functions (unchanged signatures) ──────────────────────────────────
@@ -107,10 +119,12 @@ export function parseBonuses(deal: Deal): Bonus[] {
  *      shape so all current UI imports continue to work without modification.
  */
 export function calculateSettlement(input: CalcInput): SettlementCalculation {
-  const { deal, ticketSales, expenses, comps, venueCapacity, ticketsSold } =
+  const { deal, ticketSales, expenses, comps, venueCapacity, ticketsSold, storedParsedTerms } =
     input;
 
-  const parsedTerms = parseLegacyDealToParsedTerms(deal);
+  // Use stored ParsedDealTerms when available (DB-backed, may include richer
+  // data like RecoupRules). Fall back to legacy adapter when not provided.
+  const parsedTerms = storedParsedTerms ?? parseLegacyDealToParsedTerms(deal);
 
   const result = calculateFromParsedTerms(parsedTerms, {
     ticketSales,

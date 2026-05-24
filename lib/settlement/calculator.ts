@@ -52,6 +52,8 @@ import type {
   SettlementCalculationResult,
   CalculationStep,
   CalculationWarning,
+  WorksheetLine,
+  StepSource,
 } from "./types";
 import { FORMULA_ADJUSTMENT_REGISTRY } from "./registries";
 import {
@@ -120,8 +122,9 @@ export type CalculatorActuals = {
 };
 
 /**
- * Extends SettlementCalculationResult with two extra fields needed only by
- * the compatibility wrapper in lib/dealMath.ts:
+ * Extends SettlementCalculationResult with extra fields used by the
+ * compatibility wrapper in lib/dealMath.ts and the forthcoming
+ * WorksheetSection (Module 3):
  *
  *   rawTotalExpenses   — sum of non-absorbed expenses BEFORE any capping.
  *                        The legacy UI header shows this as "Total expenses
@@ -129,12 +132,39 @@ export type CalculatorActuals = {
  *
  *   bonusesApplied     — per-bonus detail for the "bonuses applied" UI row.
  *   bonusesNotTriggered— per-bonus detail for the "bonuses not triggered" card.
+ *
+ *   worksheetLines     — enriched line-by-line breakdown for Module 3
+ *                        WorksheetSection. Empty array when the deal is
+ *                        unsupported. NOT on SettlementCalculationResult
+ *                        (public contract) — only on ExtendedCalcResult.
  */
 export type ExtendedCalcResult = SettlementCalculationResult & {
   rawTotalExpenses: number;
   bonusesApplied: BonusDetail[];
   bonusesNotTriggered: BonusDetail[];
+  worksheetLines: WorksheetLine[];
 };
+
+// ─── Expense cap scope fallback ───────────────────────────────────────────────
+
+/**
+ * TEMPORARY FALLBACK — Phase A demo only.
+ *
+ * Used when expense_cap_scope = "listed_categories_only" but no per-deal
+ * listedCategories have been provided by the LLM parsing path.
+ *
+ * These category names were referenced in one particular venue's deal notes.
+ * They are NOT universal expense categories. DO NOT treat as permanent
+ * business logic or extend to other deals without explicit LLM-parsed data.
+ *
+ * Replace with per-deal data from the future LLM intake path (Phase B+).
+ */
+const EXPENSE_CAP_LISTED_CATEGORIES_FALLBACK: string[] = [
+  "sound",
+  "lights",
+  "production",
+  "marketing",
+];
 
 // ─── Main entry point ─────────────────────────────────────────────────────────
 
@@ -250,9 +280,9 @@ export function calculateFromParsedTerms(
   let allowedExpenses: number;
   let allowedExpensesNote: string | undefined;
 
-  if (resolved && resolved.expenseMode !== "recorded") {
-    // Manual total override or signed adjustment: compute a scalar pre-cap base,
-    // then apply only the expenseCap.
+  if (resolved && (resolved.expenseMode !== "recorded" || resolved.expenseCapScope === "negotiated_adjustment")) {
+    // Manual total override, signed adjustment, or negotiated expense scope:
+    // compute a scalar pre-cap base, then apply only the expenseCap.
     //
     // hospitalityCap is a line-level concept and does not apply to a manually-
     // entered aggregate total, so it is skipped here.
@@ -260,10 +290,16 @@ export function calculateFromParsedTerms(
     // inside_hospitality_cap and inside_expense_cap recoups are treated as
     // additions to the scalar base before expenseCap (best-effort; no
     // hospitality split is possible when the expense total is manual).
-    const { resolvedBase, note } = computeResolvedExpenseBase(
-      actuals.expenses,
-      resolved,
-    );
+    let resolvedBase: number;
+    let note: string | undefined;
+
+    if (resolved.expenseCapScope === "negotiated_adjustment") {
+      const amt = resolved.negotiatedExpenseAmount ?? rawTotalExpenses;
+      resolvedBase = amt;
+      note = `Negotiated expense basis: $${amt.toLocaleString("en-US")}`;
+    } else {
+      ({ resolvedBase, note } = computeResolvedExpenseBase(actuals.expenses, resolved));
+    }
     const recoupAddition =
       recoupTotals.expenseCapAddition + recoupTotals.hospitalityCapAddition;
     const combinedBase = resolvedBase + recoupAddition;
@@ -287,13 +323,37 @@ export function calculateFromParsedTerms(
     // Default recorded path: filter by absorbedByVenue, apply caps including
     // the hospitalityCap line-level split. Identical to pre-Step-4 behaviour
     // when no recoup additions are present.
+    //
+    // When expense_cap_scope = "listed_categories_only", pre-filter to only
+    // the named categories before passing to computeAllowedExpenses. This
+    // restricts which expenses contribute to the expense cap.
+    const expensesForCap =
+      resolved?.expenseCapScope === "listed_categories_only"
+        ? actuals.expenses.filter((e) => {
+            if (e.absorbedByVenue) return false;
+            const categoryList =
+              resolved.listedCategories ?? EXPENSE_CAP_LISTED_CATEGORIES_FALLBACK;
+            return categoryList.includes(e.category);
+          })
+        : actuals.expenses;
+
     ({ allowedExpenses, allowedExpensesNote } = computeAllowedExpenses(
-      actuals.expenses,
+      expensesForCap,
       caps.expenseCap,
       caps.hospitalityCap,
       recoupTotals.hospitalityCapAddition,
       recoupTotals.expenseCapAddition,
     ));
+
+    // Prepend a scope note when category filtering was applied.
+    if (resolved?.expenseCapScope === "listed_categories_only") {
+      const categoryList =
+        resolved.listedCategories ?? EXPENSE_CAP_LISTED_CATEGORIES_FALLBACK;
+      const scopeNote = `Expense scope: listed categories only (${categoryList.join(", ")})`;
+      allowedExpensesNote = allowedExpensesNote
+        ? `${scopeNote}; ${allowedExpensesNote}`
+        : scopeNote;
+    }
   }
 
   // ── 5. Bonus evaluation ───────────────────────────────────────────────────
@@ -318,6 +378,27 @@ export function calculateFromParsedTerms(
     note: b.reason,
   }));
 
+  // Build worksheet bonus lines for Module 3 display.
+  // Earned bonuses are included with positive values; not-triggered bonuses
+  // are included with isNotTriggered=true so the UI can grey them out.
+  const worksheetBonusLines: WorksheetLine[] = [
+    ...earned.map((b, i) => ({
+      id: `bonus_${i}`,
+      label: b.label,
+      value: b.amount,
+      note: b.reason,
+      source: "bonus" as StepSource,
+    })),
+    ...notTriggered.map((b, i) => ({
+      id: `bonus_skip_${i}`,
+      label: b.label,
+      value: b.amount,
+      note: b.reason,
+      source: "bonus" as StepSource,
+      isNotTriggered: true,
+    })),
+  ];
+
   const ctx: FormulaContext = {
     grossBasis,
     fees,
@@ -326,6 +407,12 @@ export function calculateFromParsedTerms(
     allowedExpensesNote,
     earnedBonusTotal: bonusTotal,
     earnedBonusSteps,
+    worksheetBonusLines,
+    expenseAssumptionGroup:
+      resolved?.expenseCapScope === "listed_categories_only" ||
+      resolved?.expenseCapScope === "negotiated_adjustment"
+        ? "expense_cap_scope"
+        : undefined,
   };
 
   // ── 6. Formula dispatch ───────────────────────────────────────────────────
@@ -371,6 +458,31 @@ export function calculateFromParsedTerms(
         ]
       : [];
 
+  // Assemble worksheetLines: formula lines + optional recoup deduction + final total.
+  const worksheetLines: WorksheetLine[] = output.worksheetLines
+    ? [
+        ...output.worksheetLines,
+        ...(deductFull > 0
+          ? [
+              {
+                id: "recoup_deduction",
+                label: "Recoup deduction",
+                value: -deductFull,
+                source: "recoup" as StepSource,
+                note: "Deducted per deal terms (treatment: deduct_full).",
+              },
+            ]
+          : []),
+        {
+          id: "total_to_artist",
+          label: "Total to artist",
+          value: round2(postRecoupTotal),
+          source: "deal" as StepSource,
+          isFinal: true,
+        },
+      ]
+    : [];
+
   return {
     showId: parsedTerms.showId,
     supported: true,
@@ -390,6 +502,7 @@ export function calculateFromParsedTerms(
     rawTotalExpenses,
     bonusesApplied: earned,
     bonusesNotTriggered: notTriggered,
+    worksheetLines,
   };
 }
 
@@ -935,6 +1048,7 @@ function makeUnsupported(
     rawTotalExpenses: 0,
     bonusesApplied: [],
     bonusesNotTriggered: [],
+    worksheetLines: [],
   };
 }
 

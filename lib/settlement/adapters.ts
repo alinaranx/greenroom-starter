@@ -238,6 +238,18 @@ function buildPercentageOfNetDeal(ctx: AdapterContext, deal: Deal): BaseDeal {
         "The parsed value has been set to 0 as a placeholder; review required.",
     );
   }
+  // When an expense cap is present, the deal notes may not specify which
+  // expense categories count toward the cap. Emit a flag so the user can
+  // select the correct scope in Module 3.
+  if (deal.expenseCap != null) {
+    addFlag(
+      ctx,
+      "expense_cap_scope_unclear",
+      "This deal has an expense cap but the deal notes do not specify which " +
+        "expense categories count toward it. Defaulting to all pass-through expenses. " +
+        "Select 'Listed categories only' if the deal names specific categories.",
+    );
+  }
   return {
     dealType: "percentage_of_net",
     percentage: deal.percentage ?? 0,
@@ -261,6 +273,18 @@ function buildVsDeal(ctx: AdapterContext, deal: Deal): BaseDeal {
       "missing_required_deal_value",
       "Vs deal is missing a percentage in the structured fields. " +
         "The parsed value has been set to 0 as a placeholder; review required.",
+    );
+  }
+  // Emit expense_cap_scope_unclear when a net-basis vs deal carries an expense
+  // cap whose category scope is not specified. Gross-basis deals skip this
+  // because no expense deductions apply.
+  if (deal.expenseCap != null && deal.percentageBasis !== "gross") {
+    addFlag(
+      ctx,
+      "expense_cap_scope_unclear",
+      "This vs deal has an expense cap but the deal notes do not specify which " +
+        "expense categories count toward it. Defaulting to all pass-through expenses. " +
+        "Select 'Listed categories only' if the deal names specific categories.",
     );
   }
   return {

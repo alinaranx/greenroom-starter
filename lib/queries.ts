@@ -14,8 +14,12 @@ import {
   expenses,
   settlements,
   venues,
+  dealSources,
+  parsedDealTermsTable,
   type Recoup,
+  type DealSourceRow,
 } from "@/db/schema";
+import type { ParsedDealTerms } from "@/lib/settlement/types";
 import { desc, asc, eq, sql, lte } from "drizzle-orm";
 
 function todayDateString(): string {
@@ -65,19 +69,30 @@ export async function getShowById(id: string) {
   if (rows.length === 0) return null;
   const row = rows[0];
 
-  const [showTicketSales, showExpenses, showComps] = await Promise.all([
-    db
-      .select()
-      .from(ticketSales)
-      .where(eq(ticketSales.showId, id))
-      .orderBy(desc(ticketSales.capturedAt)),
-    db
-      .select()
-      .from(expenses)
-      .where(eq(expenses.showId, id))
-      .orderBy(asc(expenses.enteredAt)),
-    db.select().from(comps).where(eq(comps.showId, id)),
-  ]);
+  const [showTicketSales, showExpenses, showComps, showDealSources, parsedTermsRow] =
+    await Promise.all([
+      db
+        .select()
+        .from(ticketSales)
+        .where(eq(ticketSales.showId, id))
+        .orderBy(desc(ticketSales.capturedAt)),
+      db
+        .select()
+        .from(expenses)
+        .where(eq(expenses.showId, id))
+        .orderBy(asc(expenses.enteredAt)),
+      db.select().from(comps).where(eq(comps.showId, id)),
+      db
+        .select()
+        .from(dealSources)
+        .where(eq(dealSources.showId, id))
+        .orderBy(asc(dealSources.createdAt)),
+      db
+        .select()
+        .from(parsedDealTermsTable)
+        .where(eq(parsedDealTermsTable.showId, id))
+        .limit(1),
+    ]);
 
   let recoups: Recoup[] = [];
   if (row.settlement?.recoupsJson) {
@@ -89,12 +104,28 @@ export async function getShowById(id: string) {
     }
   }
 
+  // Parse stored ParsedDealTerms JSON. Returns null when no row exists or
+  // when the JSON is malformed (falls back to adapter-derived terms in the UI).
+  let parsedTerms: ParsedDealTerms | null = null;
+  if (parsedTermsRow.length > 0) {
+    try {
+      const candidate = JSON.parse(parsedTermsRow[0].termsJson);
+      if (candidate && typeof candidate === "object" && "baseDeal" in candidate) {
+        parsedTerms = candidate as ParsedDealTerms;
+      }
+    } catch {
+      // Malformed JSON — fall back to adapter
+    }
+  }
+
   return {
     ...row,
     ticketSales: showTicketSales,
     expenses: showExpenses,
     comps: showComps,
     recoups,
+    dealSources: showDealSources as DealSourceRow[],
+    parsedTerms,
   };
 }
 
