@@ -41,3 +41,9 @@ yarn-error.log*
 next-env.d.ts
 backups/
 data/demo-snapshots/
+data/greenroom 2.db
+data/greenroom 3.db
+
+# Local PRD / audit scratch (not for the repo)
+docs/audit-evidence-for-prd-memo.md
+scripts/temp-prd-audit.ts
