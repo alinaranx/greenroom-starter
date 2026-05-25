@@ -78,16 +78,32 @@ const VENUE_ID = "venue_crescent";
 const VENUE_CAPACITY = 650;
 const MARIANA_ID = "user_mariana";
 const MARCUS_ID = "user_marcus";
-// TODAY is dynamic — anchored on the moment the seed is run. This keeps the
-// product feeling current no matter when the candidate clones the repo. The
-// Coastal Spell dispute below is hardcoded to a fixed historical date (March 14, 2025)
-// because the email thread references it specifically; that show stays
-// well in the past regardless of when the seed is regenerated.
-const TODAY = (() => {
-  const d = new Date();
+// TODAY anchors the sliding show window. For normal `db:seed` it is the run date.
+// `db:reset:demo` sets DEMO_TODAY (see package.json) so rebuilds match the committed
+// demo calendar and intake-sources.jsonl snapshot.
+function parseDemoToday(value: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!m) throw new Error(`Invalid DEMO_TODAY (expected YYYY-MM-DD): ${value}`);
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
   d.setHours(0, 0, 0, 0);
   return d;
-})();
+}
+
+const TODAY = process.env.DEMO_TODAY
+  ? parseDemoToday(process.env.DEMO_TODAY)
+  : (() => {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      return d;
+    })();
+
+/** Calendar date in local timezone (avoids UTC shift from toISOString). */
+function formatLocalDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
 
 interface ArtistDef {
   id: string;
@@ -855,11 +871,14 @@ function computeSettlement(
 function dateOffset(days: number): string {
   const d = new Date(TODAY);
   d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  return formatLocalDate(d);
 }
 
 async function main() {
   console.log("🌱 Seeding 18-month Greenroom dataset…");
+  if (process.env.DEMO_TODAY) {
+    console.log(`   Demo anchor: DEMO_TODAY=${formatLocalDate(TODAY)}`);
+  }
 
   await db.delete(parsedDealTermsTable);
   await db.delete(dealSources);

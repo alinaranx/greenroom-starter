@@ -103,7 +103,7 @@ The Module 1–4 demo depends on **committed fixtures**, not a live LLM call.
 | **Commands** | `npm install` → `npm run dev` | `npm install` → `npm run db:reset:demo` → `npm run dev` |
 | **Database** | `data/greenroom.db` as committed | New `data/greenroom.db` from seed + JSONL import |
 | **Parsed deal terms** | Already in DB | Imported from `data/llm/parsed-deal-terms.jsonl` |
-| **Matches PR snapshot** | Yes | Approximate — see seams below |
+| **Matches PR snapshot** | Yes | Yes (fixed `DEMO_TODAY` + intake sync) |
 | **API key** | None | None |
 
 **Canonical artifacts for reviewers:**
@@ -118,11 +118,11 @@ data/
 
 Run `npm run verify:demo` to confirm Mode A is intact. Run it after Mode B if you want to see how far rebuild drifted from the committed snapshot.
 
-### Known seams (especially after Mode B)
+### Known seams
 
-- **Settlement math** reads `parsed_deal_terms` (from JSONL on rebuild). That path is stable.
-- **Legacy `deals` rows** are regenerated on seed; import does **not** update them. A fresh `db:reset:demo` can disagree with JSONL on a handful of shows even though parsed terms match.
-- **Show dates** slide with `TODAY` when seed runs (seed anchors on “today”), so calendars may differ by ~1 day from the committed DB.
+- **Settlement math** reads `parsed_deal_terms` (from JSONL). Stable in both modes.
+- **`db:reset:demo` pipeline:** seed → `sync:demo-intake` (applies `intake-sources.jsonl` to show dates, `deals`, and `deal_sources`) → import with `--strict`. Uses `DEMO_TODAY=2026-05-25` so the calendar matches the baked demo.
+- **`db:seed` without sync** still uses “today” as the anchor and does not apply LLM fixtures — use only for local experimentation.
 - **Intentional breadcrumbs** (e.g. prose says 85%, structured field says 75%) are part of the case study — not bugs.
 
 ---
@@ -236,6 +236,7 @@ db/
 data/                       # Markdown context + greenroom.db + llm fixtures
 scripts/
   verify-demo-db.ts         # npm run verify:demo — read-only fixture checks
+  sync-demo-from-intake.ts  # npm run sync:demo-intake — align DB to intake JSONL
 ```
 
 ---
@@ -310,14 +311,13 @@ npm run verify:demo   # optional — expect possible drift on deal_sources vs fi
 npm run dev
 ```
 
-`db:reset:demo` drops the SQLite file, recreates the schema, seeds operational data (shows,
-deals, expenses, settlements, deal sources), then imports parsed deal terms from
-`data/llm/parsed-deal-terms.jsonl`. Takes ~10 seconds. No API key. Parsed terms come from the
-committed JSONL, not a live LLM.
+`db:reset:demo` drops the SQLite file, recreates the schema, seeds with `DEMO_TODAY=2026-05-25`,
+runs `sync:demo-intake` (show dates, legacy `deals`, and `deal_sources` from
+`intake-sources.jsonl`), then imports parsed terms from `parsed-deal-terms.jsonl` with
+`--strict`. Takes ~10 seconds. No API key.
 
-This reloads **parsed terms** reliably; it does **not** reproduce the committed
-`greenroom.db` byte-for-byte (show dates and some legacy `deals` rows can differ). For the
-experience the author designed, prefer the committed DB (Mode A).
+Afterward, run `npm run verify:demo` to confirm alignment. Mode A (committed `greenroom.db`)
+is still the fastest path for reviewers.
 
 **Base reset only (no LLM fixtures):**
 
@@ -330,8 +330,10 @@ Seeds base data only. Parsed terms come from the legacy adapter until you run
 
 > **Developer notes:**
 > - `npm run verify:demo` — read-only check: DB ↔ JSONL fixture alignment (for reviewers).
+> - `npm run sync:demo-intake` — apply intake snapshot after a manual seed (included in `db:reset:demo`).
 > - `npm run audit:parsed-deal-terms` — deeper LLM quality / stale-terms report.
 > - `intakeHash` in each JSONL row ties parsed terms to the `intake-sources.jsonl` snapshot.
+> - `DEMO_TODAY` (default `2026-05-25` in `db:reset:demo`) pins the sliding show window.
 
 ### Page looks ugly or buttons aren't visible
 

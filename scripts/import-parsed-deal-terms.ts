@@ -30,12 +30,12 @@
  */
 
 import { db, client } from "@/db/index";
-import { shows, parsedDealTermsTable } from "@/db/schema";
+import { shows, dealSources, parsedDealTermsTable } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import type { ParsedDealTerms } from "@/lib/settlement/types";
-import { loadIntakeHashes } from "@/lib/settlement/intakeHash";
+import { computeIntakeHash, loadIntakeHashes } from "@/lib/settlement/intakeHash";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -145,7 +145,11 @@ function nowIso(): string {
 async function main() {
   const verbose = process.argv.includes("--verbose");
   const skipStale = process.argv.includes("--skip-stale");
+  const strict = process.argv.includes("--strict");
   console.log("import-parsed-deal-terms: starting…\n");
+  if (strict) {
+    console.log("  Mode: --strict (exit 1 on intakeHash mismatch)\n");
+  }
 
   // ── 0a. Load current intake hashes for source-snapshot validation ─────────
   const currentIntakeHashes = loadIntakeHashes(INTAKE_JSONL_PATH);
@@ -252,7 +256,7 @@ async function main() {
   }
 
   if (staleRows.length > 0) {
-    const action = skipStale ? "SKIPPED" : "IMPORTING ANYWAY";
+    const action = skipStale ? "SKIPPED" : strict ? "ABORTING" : "IMPORTING ANYWAY";
     console.log(
       `\n  ⚠  SOURCE SNAPSHOT MISMATCH — ${staleRows.length} row(s) have stale intakeHash`,
     );
@@ -262,7 +266,10 @@ async function main() {
     console.log(
       `     were generated from a different source snapshot than the current DB.`,
     );
-    console.log(`     Action: ${action}. Use --skip-stale to exclude stale rows.`);
+    console.log(
+      `     Action: ${action}. Use --skip-stale to exclude stale rows, or run`,
+    );
+    console.log(`     npm run sync:demo-intake after seed (db:reset:demo does this).`);
     if (verbose || staleRows.length <= 10) {
       for (const r of staleRows.slice(0, 20)) {
         console.log(`       ✗ ${r.showId}  parsed=${r.parsedHash}  current=${r.currentHash}`);
@@ -270,9 +277,78 @@ async function main() {
       if (staleRows.length > 20) console.log(`       … and ${staleRows.length - 20} more`);
     }
     console.log(
-      `\n     To fix: re-export (npm run export:intake-sources), re-run the LLM,`,
+      `\n     To fix: npm run sync:demo-intake, or re-export + LLM + re-import.\n`,
     );
-    console.log(`     then re-import.\n`);
+
+    if (strict) {
+      console.error(
+        `import-parsed-deal-terms: aborted (${staleRows.length} stale intakeHash row(s)).`,
+      );
+      await client.close();
+      process.exit(1);
+    }
+  }
+
+  // ── 2c. Strict: live deal_sources hash must match parsed intakeHash ────────
+  if (strict && finalToImport.length > 0) {
+    const showIds = finalToImport.map((t) => t.showId);
+    const sourceRows = await db
+      .select()
+      .from(dealSources)
+      .where(inArray(dealSources.showId, showIds));
+
+    const sourcesByShow = new Map<
+      string,
+      Array<{ id: string; sourceType: string; rawText: string }>
+    >();
+    for (const s of sourceRows) {
+      let list = sourcesByShow.get(s.showId);
+      if (!list) {
+        list = [];
+        sourcesByShow.set(s.showId, list);
+      }
+      list.push({ id: s.id, sourceType: s.sourceType, rawText: s.rawText });
+    }
+
+    const liveDrift: StaleHashResult[] = [];
+    for (const terms of finalToImport) {
+      const parsedHash = (terms as ParsedDealTerms & { intakeHash?: string })
+        .intakeHash;
+      if (!parsedHash) continue;
+      const sources = sourcesByShow.get(terms.showId) ?? [];
+      const liveHash = computeIntakeHash({
+        showId: terms.showId,
+        dealId: `deal_${terms.showId}`,
+        sources,
+      });
+      if (liveHash !== parsedHash) {
+        liveDrift.push({
+          showId: terms.showId,
+          parsedHash,
+          currentHash: liveHash,
+        });
+      }
+    }
+
+    if (liveDrift.length > 0) {
+      console.error(
+        `\n  ✗ LIVE DB SOURCE DRIFT — ${liveDrift.length} show(s): deal_sources ≠ parsed intakeHash`,
+      );
+      console.error(`     Run npm run sync:demo-intake after seed, then re-import.`);
+      for (const r of liveDrift.slice(0, 15)) {
+        console.error(
+          `       ${r.showId}  parsed=${r.parsedHash}  live=${r.currentHash}`,
+        );
+      }
+      if (liveDrift.length > 15) {
+        console.error(`       … and ${liveDrift.length - 15} more`);
+      }
+      await client.close();
+      process.exit(1);
+    }
+    console.log(
+      `  ✓ Live deal_sources hashes match parsed intakeHash (${finalToImport.length} shows)`,
+    );
   }
 
   // ── 3. Load existing parsed_deal_terms rows for upsert decision ───────────
