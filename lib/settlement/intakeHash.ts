@@ -31,6 +31,7 @@
  */
 
 import { createHash } from "crypto";
+import { readFileSync, existsSync } from "fs";
 
 export type IntakeHashInput = {
   showId: string;
@@ -70,12 +71,10 @@ export function computeIntakeHash(input: IntakeHashInput): string {
 export function loadIntakeHashes(jsonlPath: string): Map<string, string> {
   const map = new Map<string, string>();
 
+  if (!existsSync(jsonlPath)) return map;
+
   let content: string;
   try {
-    // Dynamic require so callers in non-Node environments can tree-shake this.
-    // In practice this module is scripts-only.
-    const { readFileSync, existsSync } = require("fs") as typeof import("fs");
-    if (!existsSync(jsonlPath)) return map;
     content = readFileSync(jsonlPath, "utf8");
   } catch {
     return map;
