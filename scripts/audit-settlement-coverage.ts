@@ -532,7 +532,6 @@ async function main() {
   // ── 4. Compute summary metrics ────────────────────────────────────────────
 
   const supported    = analyses.filter((a) => a.calculationSupported);
-  const unsupported  = analyses.filter((a) => !a.calculationSupported);
   const actionable   = analyses.filter((a) => a.hasActionableGroup);
   const displayOnly  = analyses.filter((a) => a.hasDisplayOnlyFlagOnly);
   const unsuppForm   = analyses.filter((a) => a.hasUnsupportedFormula);

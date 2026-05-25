@@ -42,7 +42,7 @@ import {
   parsedDealTermsTable,
   artists,
 } from "@/db/schema";
-import type { Deal, Settlement, Recoup } from "@/db/schema";
+import type { Recoup } from "@/db/schema";
 import type { ParsedDealTerms, RecoupCategory } from "@/lib/settlement/types";
 import { lte, inArray } from "drizzle-orm";
 
@@ -212,19 +212,6 @@ function hr(widths: number[]): string {
   return widths.map((w) => "─".repeat(w)).join("  ");
 }
 
-function wrap(text: string, max = 90): string[] {
-  const lines: string[] = [];
-  let s = text.replace(/\s+/g, " ").trim();
-  while (s.length > max) {
-    const cut = s.lastIndexOf(" ", max);
-    const at  = cut > 0 ? cut : max;
-    lines.push(s.slice(0, at));
-    s = s.slice(at + 1);
-  }
-  if (s) lines.push(s);
-  return lines;
-}
-
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -238,7 +225,6 @@ async function main() {
     .where(lte(shows.date, today));
 
   const allShowIds = pastShows.map((r) => r.show.id);
-  const showById   = new Map(pastShows.map((r) => [r.show.id, r.show]));
   const CHUNK = 200;
 
   console.log(`  Loading ${allShowIds.length} past shows…`);
@@ -519,7 +505,6 @@ async function main() {
 
   for (const [showId, rows] of sortedShows) {
     const first = rows[0];
-    const hasDisputed = rows.some((r) => r.recoupStatus === "disputed");
 
     console.log(`\n${"─".repeat(100)}`);
     console.log(`  ${first.showDate}  ${showId}  ${first.artistName.padEnd(24)}  ${first.dealType}  [${first.settlementStatus.toUpperCase()}]`);

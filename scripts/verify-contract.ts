@@ -21,10 +21,10 @@ import {
   settlements,
   venues,
 } from "@/db/schema";
-import { eq, desc, lte } from "drizzle-orm";
+import { eq, desc } from "drizzle-orm";
 import { parseLegacyDealToParsedTerms } from "@/lib/settlement/adapters";
 import { calculateFromParsedTerms } from "@/lib/settlement/calculator";
-import type { ParsedDealTerms, CalculationWarning } from "@/lib/settlement/types";
+import type { ParsedDealTerms } from "@/lib/settlement/types";
 import type { ExtendedCalcResult } from "@/lib/settlement/calculator";
 
 // ─── Formatting helpers ───────────────────────────────────────────────────────
