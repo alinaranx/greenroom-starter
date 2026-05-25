@@ -14,7 +14,8 @@
     "db:studio": "drizzle-kit studio",
     "export:intake-sources": "tsx scripts/export-intake-sources.ts",
     "import:parsed-deal-terms": "tsx scripts/import-parsed-deal-terms.ts",
-    "audit:parsed-deal-terms": "tsx scripts/audit-parsed-deal-terms.ts"
+    "audit:parsed-deal-terms": "tsx scripts/audit-parsed-deal-terms.ts",
+    "verify:demo": "tsx scripts/verify-demo-db.ts"
   },
   "dependencies": {
     "@libsql/client": "^0.17.3",

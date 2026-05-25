@@ -10,18 +10,16 @@ This is the starter codebase for the Greenroom Applied AI PM case study.
 
 ---
 
-> **Reviewer setup (3 commands, ~30 seconds, no API key needed):**
+> **Reviewer setup (~30 seconds, no API key needed):**
 >
 > ```bash
 > npm install
-> npm run db:reset:demo   # rebuilds DB + restores full Module 1–4 demo dataset from committed fixtures
 > npm run dev
 > ```
 >
-> `db:reset:demo` rebuilds the SQLite database from scratch and imports the parsed deal terms from
-> `data/llm/parsed-deal-terms.jsonl` — a committed, deterministic fixture file. No live LLM call
-> is made and no API key is required. See [Troubleshooting](#troubleshooting) for details on the
-> difference between `db:reset` and `db:reset:demo`.
+> Uses the committed **`data/greenroom.db`** with pre-loaded parsed deal terms. **Do not run
+> `db:reset:demo`** unless you intentionally want to rebuild from fixtures (see
+> [Demo data setup](#demo-data-setup-two-modes) below).
 
 ---
 
@@ -63,7 +61,15 @@ npm install
 
 This pulls down all the JavaScript packages the project needs. Takes about 60 seconds. You may see a few warnings — those are normal and safe to ignore.
 
-### 4. Start the app
+### 4. (Optional) Verify the demo database
+
+```bash
+npm run verify:demo
+```
+
+Read-only check that `data/greenroom.db` matches `data/llm/parsed-deal-terms.jsonl` and the Coastal Spell narrative show. Helpful before you push or if you edited the DB by hand.
+
+### 5. Start the app
 
 ```bash
 npm run dev
@@ -78,13 +84,46 @@ You'll see something like:
 ✓ Ready in 1.2s
 ```
 
-### 5. Open it in your browser
+### 6. Open it in your browser
 
 Go to **[http://localhost:3000](http://localhost:3000)**.
 
 You'll land on Mariana's home view at The Crescent. **Click "Where to start" in the sidebar** for an in-product orientation.
 
 > **Tip:** Press **⌘K** (Mac) or **Ctrl+K** (Windows/Linux) anywhere in the app to open the command palette — search across shows and artists instantly.
+
+---
+
+## Demo data setup (two modes)
+
+The Module 1–4 demo depends on **committed fixtures**, not a live LLM call.
+
+| | **Mode A — Reviewer (recommended)** | **Mode B — Rebuild from fixtures** |
+|---|---|---|
+| **Commands** | `npm install` → `npm run dev` | `npm install` → `npm run db:reset:demo` → `npm run dev` |
+| **Database** | `data/greenroom.db` as committed | New `data/greenroom.db` from seed + JSONL import |
+| **Parsed deal terms** | Already in DB | Imported from `data/llm/parsed-deal-terms.jsonl` |
+| **Matches PR snapshot** | Yes | Approximate — see seams below |
+| **API key** | None | None |
+
+**Canonical artifacts for reviewers:**
+
+```
+data/
+  greenroom.db                      # baked demo snapshot (Mode A)
+  llm/
+    intake-sources.jsonl            # LLM input snapshot (export output)
+    parsed-deal-terms.jsonl         # LLM output fixture (no re-parse needed)
+```
+
+Run `npm run verify:demo` to confirm Mode A is intact. Run it after Mode B if you want to see how far rebuild drifted from the committed snapshot.
+
+### Known seams (especially after Mode B)
+
+- **Settlement math** reads `parsed_deal_terms` (from JSONL on rebuild). That path is stable.
+- **Legacy `deals` rows** are regenerated on seed; import does **not** update them. A fresh `db:reset:demo` can disagree with JSONL on a handful of shows even though parsed terms match.
+- **Show dates** slide with `TODAY` when seed runs (seed anchors on “today”), so calendars may differ by ~1 day from the committed DB.
+- **Intentional breadcrumbs** (e.g. prose says 85%, structured field says 75%) are part of the case study — not bugs.
 
 ---
 
@@ -152,7 +191,10 @@ We'd encourage you to read the data closely, query `data/greenroom.db` directly,
 data/
 ├── ceo-memo.md            # Pri's Q4 memo: "winning on completeness, losing on craft"
 ├── dispute-thread.md      # The March 2025 marketing-recoup dispute, in full
-├── greenroom.db           # SQLite database — pre-seeded, ready to go
+├── greenroom.db           # SQLite database — pre-seeded demo (Mode A)
+├── llm/
+│   ├── intake-sources.jsonl
+│   └── parsed-deal-terms.jsonl   # committed LLM fixtures (Mode B import)
 └── transcripts/
     ├── mariana.md         # 30-min interview with the booker
     ├── diego.md           # Tour manager perspective
@@ -191,7 +233,9 @@ db/
   schema.ts                 # All tables, commented
   seed.ts                   # The 24-month synthetic seed
   index.ts                  # libsql + Drizzle client
-data/                       # Markdown context + greenroom.db
+data/                       # Markdown context + greenroom.db + llm fixtures
+scripts/
+  verify-demo-db.ts         # npm run verify:demo — read-only fixture checks
 ```
 
 ---
@@ -251,32 +295,43 @@ npm install
 
 ### The database looks empty, or you broke the data while exploring
 
-**For reviewers and demo setup — use this:**
+**Reviewers restoring the PR snapshot** — re-clone or restore `data/greenroom.db` from git, then:
+
+```bash
+npm run verify:demo
+npm run dev
+```
+
+**Developers rebuilding from fixtures (Mode B):**
 
 ```bash
 npm run db:reset:demo
+npm run verify:demo   # optional — expect possible drift on deal_sources vs fixture
+npm run dev
 ```
 
-This drops the SQLite file, recreates the schema, seeds 24 months of operational data (shows,
-deals, expenses, settlements, deal sources), and then imports the Module 1–4 parsed deal terms
-from `data/llm/parsed-deal-terms.jsonl`. Takes ~10 seconds. Deterministic — same data every time.
-No API key required. The parsed deal terms are committed fixtures, not generated live.
+`db:reset:demo` drops the SQLite file, recreates the schema, seeds operational data (shows,
+deals, expenses, settlements, deal sources), then imports parsed deal terms from
+`data/llm/parsed-deal-terms.jsonl`. Takes ~10 seconds. No API key. Parsed terms come from the
+committed JSONL, not a live LLM.
 
-**Base reset only (no parsed deal terms):**
+This reloads **parsed terms** reliably; it does **not** reproduce the committed
+`greenroom.db` byte-for-byte (show dates and some legacy `deals` rows can differ). For the
+experience the author designed, prefer the committed DB (Mode A).
+
+**Base reset only (no LLM fixtures):**
 
 ```bash
 npm run db:reset
 ```
 
-This drops and re-seeds the base operational data only. The `parsed_deal_terms` table will be
-populated with adapter-derived terms (correct for settlement math, but without the LLM-sourced
-ambiguity flags, recoup rules, or deal summaries). Run `npm run import:parsed-deal-terms`
-afterward to restore the full parsed terms from the committed fixture file.
+Seeds base data only. Parsed terms come from the legacy adapter until you run
+`npm run import:parsed-deal-terms`.
 
-> **Developer note:** `data/llm/parsed-deal-terms.jsonl` is a committed fixture generated from
-> the LLM pipeline (see `scripts/import-parsed-deal-terms.ts`). The `intakeHash` in each row
-> lets the import script detect if the DB sources have drifted from the fixture snapshot. Run
-> `npm run audit:parsed-deal-terms` to see the hash-validation report.
+> **Developer notes:**
+> - `npm run verify:demo` — read-only check: DB ↔ JSONL fixture alignment (for reviewers).
+> - `npm run audit:parsed-deal-terms` — deeper LLM quality / stale-terms report.
+> - `intakeHash` in each JSONL row ties parsed terms to the `intake-sources.jsonl` snapshot.
 
 ### Page looks ugly or buttons aren't visible
 
