@@ -10,6 +10,21 @@ This is the starter codebase for the Greenroom Applied AI PM case study.
 
 ---
 
+> **Reviewer setup (3 commands, ~30 seconds, no API key needed):**
+>
+> ```bash
+> npm install
+> npm run db:reset:demo   # rebuilds DB + restores full Module 1–4 demo dataset from committed fixtures
+> npm run dev
+> ```
+>
+> `db:reset:demo` rebuilds the SQLite database from scratch and imports the parsed deal terms from
+> `data/llm/parsed-deal-terms.jsonl` — a committed, deterministic fixture file. No live LLM call
+> is made and no API key is required. See [Troubleshooting](#troubleshooting) for details on the
+> difference between `db:reset` and `db:reset:demo`.
+
+---
+
 You're looking at a working but mediocre product. It's enough to feel real, but every workflow has gaps. **Your job isn't to fix everything — it's to pick a slice and design it well.** See your case study brief for full instructions.
 
 ## Before you start
@@ -236,23 +251,32 @@ npm install
 
 ### The database looks empty, or you broke the data while exploring
 
-Reset the database:
+**For reviewers and demo setup — use this:**
+
+```bash
+npm run db:reset:demo
+```
+
+This drops the SQLite file, recreates the schema, seeds 24 months of operational data (shows,
+deals, expenses, settlements, deal sources), and then imports the Module 1–4 parsed deal terms
+from `data/llm/parsed-deal-terms.jsonl`. Takes ~10 seconds. Deterministic — same data every time.
+No API key required. The parsed deal terms are committed fixtures, not generated live.
+
+**Base reset only (no parsed deal terms):**
 
 ```bash
 npm run db:reset
 ```
 
-This drops the SQLite file and regenerates 24 months of data. Takes ~5 seconds. Deterministic — same data every time.
+This drops and re-seeds the base operational data only. The `parsed_deal_terms` table will be
+populated with adapter-derived terms (correct for settlement math, but without the LLM-sourced
+ambiguity flags, recoup rules, or deal summaries). Run `npm run import:parsed-deal-terms`
+afterward to restore the full parsed terms from the committed fixture file.
 
-> ⚠ **After running `db:reset` or `db:seed`, you must re-run the LLM pipeline** or settlement calculations will use parsed terms generated from different source text. The required order is:
->
-> ```bash
-> npm run export:intake-sources   # 1. export current DB sources
-> # 2. send intake-sources.jsonl to the LLM → receive parsed-deal-terms.jsonl
-> npm run import:parsed-deal-terms # 3. import parsed terms into DB
-> ```
->
-> The `intakeHash` field in each parsed row lets the import script detect mismatches automatically (`source_snapshot_mismatch` flag). Run `npm run audit:parsed-deal-terms` to see the full stale-terms report.
+> **Developer note:** `data/llm/parsed-deal-terms.jsonl` is a committed fixture generated from
+> the LLM pipeline (see `scripts/import-parsed-deal-terms.ts`). The `intakeHash` in each row
+> lets the import script detect if the DB sources have drifted from the fixture snapshot. Run
+> `npm run audit:parsed-deal-terms` to see the hash-validation report.
 
 ### Page looks ugly or buttons aren't visible
 
