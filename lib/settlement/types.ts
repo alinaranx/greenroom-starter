@@ -401,10 +401,21 @@ export type AmbiguityFlag = {
  *
  * Does NOT include actuals (ticket sales, expenses, comps). Those remain in
  * the operational tables and are passed separately to the calculation engine.
+ *
+ * Provenance fields (schemaVersion, generatedBy, dealId) are stored inside
+ * termsJson alongside the calculation fields. They are optional so existing
+ * adapter-generated and seed-enriched records continue to deserialise without
+ * modification.
  */
 export type ParsedDealTerms = {
   id: string;
   showId: string;
+  /**
+   * ID of the legacy `deals` row used as hint context during LLM parsing.
+   * Optional — present when the exporter embedded legacyHints for this show.
+   * Never used as a calculation input.
+   */
+  dealId?: string;
   /** Display-only natural-language summary of the interpreted deal. */
   dealSummary: string;
   baseDeal: BaseDeal;
@@ -415,6 +426,33 @@ export type ParsedDealTerms = {
   sourceRefs: SourceRef[];
   createdAt: string;
   updatedAt: string;
+  /**
+   * Schema version of the termsJson format.
+   * The import pipeline uses this to reject stale or mismatched LLM output.
+   * Current version: "1.0".
+   * Absent on legacy adapter-generated records (treated as pre-versioned).
+   */
+  schemaVersion?: string;
+  /**
+   * Identifies how this ParsedDealTerms was produced:
+   *   "adapter:legacy"  — parseLegacyDealToParsedTerms() in adapters.ts
+   *   "seed:enriched"   — adapter output + manual enrichment in seed.ts
+   *   "llm:<model-id>"  — LLM via the export/import pipeline
+   * Absent on legacy adapter-generated records.
+   */
+  generatedBy?: string;
+  /**
+   * SHA-256 prefix (first 16 hex chars) of the intake-sources snapshot the LLM
+   * received when generating this record. Computed by export-intake-sources and
+   * copied verbatim through the LLM pipeline into the ParsedDealTerms output.
+   *
+   * Used by import-parsed-deal-terms and audit-parsed-deal-terms to detect stale
+   * parsed terms: if the current intake-sources.jsonl produces a different hash,
+   * the DB sources have changed since the LLM ran (e.g. db:seed was re-run).
+   *
+   * Absent on records generated before this field was introduced (pre-v1.1).
+   */
+  intakeHash?: string;
 };
 
 // ─── Assumptions ─────────────────────────────────────────────────────────────
@@ -438,12 +476,15 @@ export type AssumptionGroupType =
  * A single assumption option rendered in the Module 3 UI.
  * `calculationEffect` is a plain-English description shown to the user.
  * `requiresManualValue` signals that the option needs a numeric input.
+ * `hidden` means the option is reserved/placeholder and must not be rendered.
  */
 export type AssumptionOption = {
   id: string;
   label: string;
   calculationEffect: string;
   requiresManualValue?: boolean;
+  /** When true, the option is a placeholder and must not be shown in the UI. */
+  hidden?: boolean;
 };
 
 /** A single user choice within one assumption group for a show. */

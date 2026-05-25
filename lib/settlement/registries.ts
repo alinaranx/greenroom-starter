@@ -350,7 +350,10 @@ export const AMBIGUITY_TYPE_REGISTRY: Record<AmbiguityType, AmbiguityTypeMeta> =
       label: "Missing required deal value",
       affectedArea: "base_deal",
       defaultSeverity: "high",
-      assumptionGroup: "manual_deal_value_override",
+      // Display-only: the calculator blocks at step 2 on this flag before any
+      // manual overrides (step 4) are applied, so offering override options is
+      // misleading. Re-parse or source clarification required.
+      assumptionGroup: null,
     },
 
     // ── Bonus ──
@@ -359,7 +362,9 @@ export const AMBIGUITY_TYPE_REGISTRY: Record<AmbiguityType, AmbiguityTypeMeta> =
       label: "Bonus threshold unclear",
       affectedArea: "bonus",
       defaultSeverity: "medium",
-      assumptionGroup: "manual_deal_value_override",
+      // Maps to bonus_basis so the user can supply a manual_bonus_override.
+      // The UI filters to show only manual_bonus_override for this flag type.
+      assumptionGroup: "bonus_basis",
     },
     bonus_basis_unclear: {
       type: "bonus_basis_unclear",
@@ -396,7 +401,9 @@ export const AMBIGUITY_TYPE_REGISTRY: Record<AmbiguityType, AmbiguityTypeMeta> =
       label: "Tier basis unclear",
       affectedArea: "formula_adjustment",
       defaultSeverity: "medium",
-      assumptionGroup: "tier_basis",
+      // Display-only: tiered formulas are unsupported, so any tier_basis selection
+      // is metadata only (never read by the calculator). No assumption group.
+      assumptionGroup: null,
     },
 
     // ── Recoup ──
@@ -412,7 +419,10 @@ export const AMBIGUITY_TYPE_REGISTRY: Record<AmbiguityType, AmbiguityTypeMeta> =
       label: "Recoup amount unclear",
       affectedArea: "recoup",
       defaultSeverity: "high",
-      assumptionGroup: "manual_deal_value_override",
+      // Display-only: no manual_recoup_amount path exists in the calculator.
+      // The recoup is excluded from the calculation (default exclude treatment).
+      // Re-parse or source clarification required to resolve.
+      assumptionGroup: null,
     },
 
     // ── Actuals treatment ──
@@ -487,14 +497,16 @@ export const ASSUMPTION_REGISTRY: Record<
     },
     {
       /**
-       * PLACEHOLDER — not yet implemented.
+       * PLACEHOLDER — not yet implemented. Hidden from UI.
        * Reserves the option ID for a future negotiated custom recoup amount.
-       * No UI, no resolver logic, no calculator integration in Phase A.
+       * No resolver logic, no calculator integration.
+       * Do not remove — preserves the ID for future migration.
        */
       id: "custom_recoup_amount",
       label: "Negotiated adjustment",
       requiresManualValue: true,
       calculationEffect: "PLACEHOLDER — not yet implemented.",
+      hidden: true,
     },
   ],
 

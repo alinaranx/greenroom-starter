@@ -244,6 +244,16 @@ npm run db:reset
 
 This drops the SQLite file and regenerates 24 months of data. Takes ~5 seconds. Deterministic — same data every time.
 
+> ⚠ **After running `db:reset` or `db:seed`, you must re-run the LLM pipeline** or settlement calculations will use parsed terms generated from different source text. The required order is:
+>
+> ```bash
+> npm run export:intake-sources   # 1. export current DB sources
+> # 2. send intake-sources.jsonl to the LLM → receive parsed-deal-terms.jsonl
+> npm run import:parsed-deal-terms # 3. import parsed terms into DB
+> ```
+>
+> The `intakeHash` field in each parsed row lets the import script detect mismatches automatically (`source_snapshot_mismatch` flag). Run `npm run audit:parsed-deal-terms` to see the full stale-terms report.
+
 ### Page looks ugly or buttons aren't visible
 
 Hard-refresh your browser to clear the CSS cache:

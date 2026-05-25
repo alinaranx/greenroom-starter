@@ -22,7 +22,7 @@ import {
   Field,
 } from "@/components/ui/card";
 import { StatusBadge, DealTypeBadge, PlainBadge } from "@/components/ui/badge";
-import { calculateSettlement } from "@/lib/dealMath";
+import { calculateFromParsedTerms } from "@/lib/settlement/calculator";
 import {
   formatMoney,
   formatShowDateFull,
@@ -64,17 +64,19 @@ export default async function SettlePage({
     );
   }
 
-  // Use stored ParsedDealTerms when available (DB-backed, may include richer
-  // data such as RecoupRules and multi-source ambiguity flags). Fall back to
-  // the adapter when no DB record exists for this show.
+  // Use stored ParsedDealTerms when available (DB-backed LLM-parsed terms
+  // with richer data: RecoupRules, multi-source ambiguity flags, evidence).
+  // Fall back to the legacy adapter ONLY when no parsed_deal_terms row exists.
+  // Never merge parsed terms with legacy deal fields.
   const parsedTerms = data.parsedTerms ?? parseLegacyDealToParsedTerms(deal);
 
-  const calc = calculateSettlement({
-    deal,
+  // Supported-deal check driven entirely by ParsedDealTerms baseDeal —
+  // never reads legacy deal columns for the calculation decision.
+  const calc = calculateFromParsedTerms(parsedTerms, {
     ticketSales,
     expenses,
+    comps,
     venueCapacity: data.venue?.capacity ?? undefined,
-    storedParsedTerms: parsedTerms,
   });
   const grossSoFar = ticketSales.reduce((sum, t) => sum + t.gross, 0);
   const totalFees = ticketSales.reduce((sum, t) => sum + t.fees, 0);
@@ -153,6 +155,9 @@ export default async function SettlePage({
             comps={comps}
             venueCapacity={data.venue?.capacity ?? undefined}
             existingTotalToArtist={settlement?.totalToArtist ?? null}
+            artistName={artist?.name ?? "Unknown"}
+            showDate={show.date}
+            settlementStatus={settlement?.status ?? null}
           />
         )}
 

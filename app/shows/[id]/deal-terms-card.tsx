@@ -265,6 +265,74 @@ function DealTermsContent({
   );
 }
 
+// ─── Module 2: shared helpers ─────────────────────────────────────────────────
+
+/**
+ * Three-tier provenance for a ParsedDealTerms object.
+ *   "llm"             — produced by the LLM import pipeline (generatedBy starts with "llm")
+ *   "db-adapter"      — stored in parsed_deal_terms but adapter-derived (no LLM generatedBy)
+ *   "legacy-fallback" — runtime adapter output; no stored row (id starts with "legacy:")
+ *
+ * Used to set labels, subtitles, and fallback notices throughout Module 2.
+ */
+type ParsedTermsProvenance = "llm" | "db-adapter" | "legacy-fallback";
+
+function getParsedTermsProvenance(pt: ParsedDealTerms): ParsedTermsProvenance {
+  if (pt.generatedBy?.startsWith("llm")) return "llm";
+  if (!pt.id.startsWith("legacy:")) return "db-adapter";
+  return "legacy-fallback";
+}
+
+/**
+ * Synthesises a one-line deal summary from structured ParsedDealTerms fields.
+ * Used only when parsedTerms.dealSummary is absent or empty — the LLM and
+ * adapter almost always populate it, so this is a defensive fallback only.
+ */
+export function synthesizeDealSummary(pt: ParsedDealTerms): string {
+  const bd = pt.baseDeal;
+  const fmt = (n: number) => `$${n.toLocaleString("en-US")}`;
+  const pct = (n: number) => `${(n * 100).toFixed(0)}%`;
+  const parts: string[] = [];
+
+  switch (bd.dealType) {
+    case "flat":
+      parts.push(`Flat guarantee of ${fmt(bd.guaranteeAmount)}`);
+      break;
+    case "percentage_of_gross":
+      parts.push(`${pct(bd.percentage)} of gross box office`);
+      break;
+    case "percentage_of_net":
+      parts.push(`${pct(bd.percentage)} of net`);
+      if (bd.expenseCap != null) parts.push(`expense cap ${fmt(bd.expenseCap)}`);
+      if (bd.hospitalityCap != null) parts.push(`hospitality cap ${fmt(bd.hospitalityCap)}`);
+      break;
+    case "vs": {
+      const u = bd.upside;
+      parts.push(`${fmt(bd.guaranteeAmount)} vs`);
+      if (u.type === "percentage_of_net") parts.push(`${pct(u.percentage)} of net`);
+      else if (u.type === "percentage_of_gross") parts.push(`${pct(u.percentage)} of gross`);
+      else if (u.type === "tiered_percentage_of_net") parts.push("tiered % of net");
+      else if (u.type === "tiered_percentage_of_gross") parts.push("tiered % of gross");
+      else if (u.type === "walkout_pot") parts.push("walkout pot");
+      break;
+    }
+    case "door":
+      parts.push("Door deal");
+      if (bd.expenseCap != null) parts.push(`expense cap ${fmt(bd.expenseCap)}`);
+      if (bd.hospitalityCap != null) parts.push(`hospitality cap ${fmt(bd.hospitalityCap)}`);
+      break;
+  }
+
+  if (pt.bonusRules.length > 0)
+    parts.push(`with ${pt.bonusRules.length} bonus rule${pt.bonusRules.length > 1 ? "s" : ""}`);
+  if (pt.recoupRules.length > 0)
+    parts.push(`${pt.recoupRules.length} recoup deduction${pt.recoupRules.length > 1 ? "s" : ""}`);
+  if (pt.formulaAdjustments.length > 0)
+    parts.push(`formula adjustments present`);
+
+  return parts.length > 0 ? parts.join(", ") + "." : `${bd.dealType} deal.`;
+}
+
 // ─── Module 2: AI Deal Analysis — folded (inline compact card) ────────────────
 
 function AiAnalysisFolded({
@@ -278,10 +346,14 @@ function AiAnalysisFolded({
 }) {
   const { dealSummary, ambiguityFlags, bonusRules, formulaAdjustments, recoupRules } =
     parsedTerms;
-  const isDbBacked = !parsedTerms.id.startsWith("legacy:");
+
+  const provenance = getParsedTermsProvenance(parsedTerms);
+
+  // Prefer stored dealSummary; synthesise from structured fields if absent.
+  const effectiveSummary = dealSummary?.trim() || synthesizeDealSummary(parsedTerms);
 
   const hasContent =
-    !!dealSummary ||
+    !!effectiveSummary ||
     bonusRules.length > 0 ||
     formulaAdjustments.length > 0 ||
     recoupRules.length > 0 ||
@@ -289,16 +361,17 @@ function AiAnalysisFolded({
 
   if (!hasContent) return null;
 
-  // expense_cap_scope_unclear without real document evidence is a structural
-  // inference — it belongs in Module 3 (settlement assumptions), not here.
-  // Adapter-generated flags always carry a synthetic "legacy_deal:" sourceRef
-  // (never length 0), so we check for at least one real document ref instead.
-  const moduleFlags = ambiguityFlags.filter((f) => {
-    if (f.type === "expense_cap_scope_unclear") {
-      return f.sourceRefs.some((r) => !r.sourceId.startsWith("legacy_deal:"));
-    }
-    return true;
-  });
+  // Only surface flags backed by at least one real intake-source document.
+  // Flags whose only evidence is a legacy_deal: or synthetic: sourceRef are
+  // structural inferences — Module 3 surfaces those via assumption prompts instead.
+  const moduleFlags = ambiguityFlags.filter(
+    (f) =>
+      f.sourceRefs.length > 0 &&
+      f.sourceRefs.some(
+        (r) =>
+          !r.sourceId.startsWith("legacy_deal:") && !r.sourceId.startsWith("synthetic:"),
+      ),
+  );
   const openFlags = moduleFlags.filter((f) => !dismissedFlagIds.has(f.id));
 
   return (
@@ -307,15 +380,19 @@ function AiAnalysisFolded({
         <div className="flex items-start justify-between gap-3">
           <div className="flex-1 min-w-0 space-y-1.5">
             <div className="eyebrow text-[10px] text-ink-400">
-              {isDbBacked ? "AI deal analysis" : "Deal interpretation"}
+              {provenance === "llm"
+                ? "AI deal analysis"
+                : provenance === "db-adapter"
+                  ? "Deal interpretation"
+                  : "Deal interpretation — adapter fallback"}
             </div>
 
-            {dealSummary && (
-              <p className="text-[12px] text-ink-600 leading-relaxed line-clamp-2">
-                <span className="font-medium text-ink-700">Deal summary: </span>
-                {dealSummary}
-              </p>
-            )}
+            <p className="text-[12px] text-ink-600 leading-relaxed line-clamp-2">
+              <span className="font-medium text-ink-700">
+                {provenance === "legacy-fallback" ? "Deal notes (legacy): " : "Deal summary: "}
+              </span>
+              {effectiveSummary}
+            </p>
 
             {openFlags.length > 0 && (
               <p className="text-[12px] text-ink-600 leading-snug line-clamp-1">
@@ -374,16 +451,22 @@ function AiAnalysisModal({
     ambiguityFlags,
   } = parsedTerms;
 
-  const isDbBacked = !parsedTerms.id.startsWith("legacy:");
-  // expense_cap_scope_unclear without real document evidence is surfaced in
-  // Module 3 (settlement assumptions) instead. Adapter flags always carry a
-  // synthetic "legacy_deal:" sourceRef, so we check for at least one real ref.
-  const moduleFlags = ambiguityFlags.filter((f) => {
-    if (f.type === "expense_cap_scope_unclear") {
-      return f.sourceRefs.some((r) => !r.sourceId.startsWith("legacy_deal:"));
-    }
-    return true;
-  });
+  const provenance = getParsedTermsProvenance(parsedTerms);
+
+  // Prefer stored dealSummary; synthesise from structured fields if absent.
+  const effectiveSummary = dealSummary?.trim() || synthesizeDealSummary(parsedTerms);
+
+  // Only surface flags backed by at least one real intake-source document.
+  // Flags whose only evidence is a legacy_deal: or synthetic: sourceRef are
+  // structural inferences — Module 3 surfaces those via assumption prompts instead.
+  const moduleFlags = ambiguityFlags.filter(
+    (f) =>
+      f.sourceRefs.length > 0 &&
+      f.sourceRefs.some(
+        (r) =>
+          !r.sourceId.startsWith("legacy_deal:") && !r.sourceId.startsWith("synthetic:"),
+      ),
+  );
   const visibleFlags = moduleFlags.filter((f) => !dismissedFlagIds.has(f.id));
   const dismissedCount = moduleFlags.length - visibleFlags.length;
 
@@ -402,11 +485,14 @@ function AiAnalysisModal({
         <div className="flex items-start justify-between px-6 py-4 border-b border-ink-100/80 shrink-0">
           <div>
             <h2 className="text-[14px] font-semibold text-ink-900">
-              {isDbBacked ? "AI deal analysis" : "Deal interpretation"}
+              {provenance === "llm" ? "AI deal analysis" : "Deal interpretation"}
             </h2>
             <p className="text-[11px] text-ink-400 mt-0.5">
-              Read-only working model · does not overwrite the official deal
-              record or settlement math
+              {provenance === "llm"
+                ? "Read-only working model · does not overwrite the official deal record or settlement math"
+                : provenance === "db-adapter"
+                  ? "Adapter-derived · run the LLM pipeline to generate evidence-backed parsed terms"
+                  : "Legacy fallback · derived from structured deal fields only · no stored parsed terms"}
             </p>
           </div>
           <button
@@ -428,10 +514,17 @@ function AiAnalysisModal({
             <div className="pl-3 space-y-4">
 
               {/* Deal summary — plain text, no background box */}
-              {dealSummary && (
-                <p className="text-[13px] text-ink-700 leading-relaxed">
-                  {dealSummary}
-                </p>
+              {effectiveSummary && (
+                <>
+                  {provenance === "legacy-fallback" && (
+                    <div className="text-[10px] text-ink-400 uppercase tracking-wide mb-1">
+                      Deal notes (legacy adapter fallback)
+                    </div>
+                  )}
+                  <p className="text-[13px] text-ink-700 leading-relaxed">
+                    {effectiveSummary}
+                  </p>
+                </>
               )}
 
               {/* Parsed metrics grid */}
@@ -531,7 +624,7 @@ function AiAnalysisModal({
 
 // ─── Parsed base deal fields ──────────────────────────────────────────────────
 
-function BaseDealFields({ baseDeal }: { baseDeal: BaseDeal }) {
+export function BaseDealFields({ baseDeal }: { baseDeal: BaseDeal }) {
   type Row = { label: string; value: string };
   const rows: Row[] = [];
 
@@ -632,7 +725,7 @@ function evaluateBonusEarned(
   }
 }
 
-function BonusRuleRow({
+export function BonusRuleRow({
   rule,
   grossSoFar,
   netSoFar,
@@ -682,7 +775,7 @@ function BonusRuleRow({
 
 // ─── Recoup row ───────────────────────────────────────────────────────────────
 
-function RecoupRow({ rule }: { rule: RecoupRule }) {
+export function RecoupRow({ rule }: { rule: RecoupRule }) {
   return (
     <li className="flex items-center justify-between gap-4 py-2.5 px-1">
       <span className="text-[12.5px] text-ink-700 leading-snug">
@@ -786,13 +879,13 @@ function DealField({ label, value }: { label: string; value: string }) {
 }
 
 /** Section eyebrow label inside the modal. */
-function SectionLabel({ children }: { children: React.ReactNode }) {
+export function SectionLabel({ children }: { children: React.ReactNode }) {
   return (
     <div className="eyebrow text-[10px] text-ink-400 mb-3">{children}</div>
   );
 }
 
-function RecoupTreatmentBadge({
+export function RecoupTreatmentBadge({
   treatment,
 }: {
   treatment: RecoupRule["treatment"];
